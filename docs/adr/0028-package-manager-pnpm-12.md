@@ -45,7 +45,7 @@ derives pnpm from this field (`pnpm/action-setup` with no `version:`).
 - One pnpm version and one store across the maintainer's repositories.
 - Lockfile tooling that parses `pnpm-lock.yaml` must accept a multi-document
   YAML stream. `scripts/check-lockfile.sh` does; the shared
-  `kornsour/gh-automation` lockfile checks must too.
+  `lurking-walrus/gh-automation` lockfile checks must too.
 - Running pnpm 10 against this repository no longer works; use
   `corepack enable` so local pnpm matches the pin.
 - Fresh releases younger than a day are subject to pnpm's non-strict cooldown.

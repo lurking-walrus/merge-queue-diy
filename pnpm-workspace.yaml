@@ -1,7 +1,7 @@
 # pnpm 11+ reads settings from here, not from package.json's "pnpm" field.
 overrides:
   esbuild: 0.28.1
-  vite: 8.0.16
+  vite: 8.1.7
 
 # Dependency build scripts (pnpm 11+ blocks them unless listed here).
 # false = never run. esbuild's postinstall only fetches a platform binary that
