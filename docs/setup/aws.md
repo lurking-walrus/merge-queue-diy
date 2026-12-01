@@ -70,7 +70,7 @@ ideally with required reviewers, then add:
 | `MERGE_QUEUE_ALLOWED_OWNERS` | `production` variable | `<ORG>`, comma-separated if several |
 | `RESOURCE_OWNER` | `production` variable | optional; the `Owner` tag |
 | `MERGE_QUEUE_ROLE_BOUNDARY_ARN` | `production` variable | optional; a permissions boundary for every role the stack creates |
-| `AUTOMERGE_TOKEN` | Actions **and** Dependabot secret | a fine-grained token (Contents, Pull requests, Workflows: read/write). The auto-merge workflows need it so a merge to `main` triggers the deploy. |
+| `AUTOMATION_APP_CLIENT_ID`, `AUTOMATION_APP_PRIVATE_KEY` | variable; Actions **and** Dependabot secret | a GitHub App (Contents, Pull requests, Workflows: read/write) whose installation token the auto-merge workflows use, so a merge to `main` triggers the deploy. Set at the org level, or per repository. |
 
 ## 3. The two secrets
 
