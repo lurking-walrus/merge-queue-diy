@@ -258,7 +258,7 @@ describe("reconcile handler", () => {
 
 		expect(await handleMessage(w.deps, w.poke())).toEqual({
 			kind: "reconciled",
-			wakeAfterSeconds: null,
+			wakeAfterSeconds: 1800,
 			batchId: 1,
 			actions: { build: 1, report: 2 },
 		});
@@ -451,7 +451,7 @@ describe("structured logs", () => {
 			outcome: "reconciled",
 			batch: 1,
 			actions: { build: 1, report: 2 },
-			wakeAfterSeconds: null,
+			wakeAfterSeconds: 1800,
 		});
 		expect(typeof line.durationMs).toBe("number");
 		expect(Object.keys(line).sort()).toEqual(

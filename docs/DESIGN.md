@@ -160,7 +160,10 @@ on:
 ```
 
 The app watches check runs on the batch SHA against the repo's configured
-`required_checks`.
+`required_checks`. A skipped check cannot satisfy a required name while another
+run of that name is pending. After 30 minutes of pending checks, the PR's
+`merge-queue` check lists the checks still outstanding and links to the batch.
+The queue continues testing and can land when those checks pass.
 
 **Land.** All green and `main` has not moved → land (§6), delete the batch
 branch, start the next batch. `main` moved underneath (a direct push) → the
