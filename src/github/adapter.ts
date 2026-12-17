@@ -315,7 +315,10 @@ export class RestGitHub implements GitHubPort {
 			filter: "all",
 			per_page: 100,
 		});
+		const pendingRuns = new Set(runs.filter((r) => r.status !== "completed").map((r) => r.name));
 		for (const r of runs) {
+			// A skipped sibling must not make an active required check look green.
+			if (r.conclusion === "skipped" && pendingRuns.has(r.name)) continue;
 			const at = epochSeconds(r.completed_at ?? r.started_at);
 			offer(r.name, at, r.id, checkRunState(r.status, r.conclusion));
 		}
@@ -330,9 +333,8 @@ export class RestGitHub implements GitHubPort {
 
 		const failed = names.filter((n) => latest.get(n)?.state === "failure");
 		if (failed.length > 0) return { state: "failure", failed };
-		if (names.some((n) => latest.get(n)?.state !== "success")) {
-			return { state: "pending", failed: [] };
-		}
+		const pending = names.filter((n) => latest.get(n)?.state !== "success");
+		if (pending.length > 0) return { state: "pending", failed: [], pending };
 		return { state: "success", failed: [] };
 	}
 
@@ -597,7 +599,11 @@ export class RestGitHub implements GitHubPort {
 	}
 
 	async report(a: ActionOf<"report">): Promise<void> {
-		await this.upsertCheck(a.headSha, a.state, a.summary, reportCheck(a.state, a.shadow));
+		const batch = a.stalledBatch;
+		const details = batch
+			? `\n\nPending checks: ${batch.checks.join(", ") || "awaiting results"}. [View batch checks](https://github.com/${this.at.owner}/${this.at.repo}/commit/${batch.sha}/checks).`
+			: "";
+		await this.upsertCheck(a.headSha, a.state, a.summary, reportCheck(a.state, a.shadow), details);
 	}
 
 	async comment(a: ActionOf<"comment">): Promise<void> {
@@ -654,6 +660,7 @@ export class RestGitHub implements GitHubPort {
 		state: string,
 		title: string,
 		check: { status: "in_progress" | "completed"; conclusion?: string },
+		details = "",
 	): Promise<void> {
 		const runs = await this.kit.paginate(this.kit.rest.checks.listForRef, {
 			...this.at,
@@ -668,9 +675,9 @@ export class RestGitHub implements GitHubPort {
 				(r) => r.name === CHECK_NAME && (this.appId === undefined || r.app?.id === this.appId),
 			)
 			.sort((x, y) => y.id - x.id)[0];
-		const output = { title, summary: `${title}\n\nState: \`${state}\`` };
+		const output = { title, summary: `${title}\n\nState: \`${state}\`${details}` };
 		if (
-			mine?.output?.title === title &&
+			mine?.output?.summary === output.summary &&
 			mine.external_id === state &&
 			mine.status === check.status &&
 			(mine.conclusion ?? undefined) === check.conclusion

@@ -23,7 +23,6 @@ import type {
 	Member,
 	PullState,
 	QueueState,
-	ReportState,
 	Snapshot,
 	Step,
 } from "./types";
@@ -62,6 +61,8 @@ function landAction(cfg: RepoConfig, b: Batch): Action {
 		mergeMethod: cfg.mergeMethod,
 	};
 }
+
+const STALLED_BATCH_SECONDS = 30 * 60;
 
 export function decide(snap: Snapshot): Step {
 	const { config: cfg, now } = snap;
@@ -253,6 +254,15 @@ export function decide(snap: Snapshot): Step {
 		}
 	}
 
+	const testing = st.batch?.status === "testing" ? st.batch : null;
+	let stalledBatch: Extract<Action, { type: "report" }>["stalledBatch"];
+	if (testing?.sha && snap.batchChecks?.state === "pending") {
+		testing.testingSince ??= now;
+		const remaining = STALLED_BATCH_SECONDS - (now - testing.testingSince);
+		if (remaining > 0) wakeIn(remaining);
+		else stalledBatch = { sha: testing.sha, checks: snap.batchChecks.pending ?? [] };
+	}
+
 	// --- Report each PR's status, only when it changed ---------------------
 	const inBatch = new Set(st.batch?.members.map((m) => m.number) ?? []);
 	const waitingLine = st.entries.filter((e) => !inBatch.has(e.number));
@@ -261,7 +271,10 @@ export function decide(snap: Snapshot): Step {
 		if (!pulls.has(Number(key))) delete st.reported[key];
 	}
 	for (const p of byNumber) {
-		let report: { state: ReportState; summary: string } | null = null;
+		let report: Pick<
+			Extract<Action, { type: "report" }>,
+			"state" | "summary" | "stalledBatch"
+		> | null = null;
 		const position = waitingLine.findIndex((e) => e.number === p.number);
 		if (st.frozen !== null) {
 			if (wanted(p)) report = { state: "waiting", summary: `queue frozen: ${st.frozen}` };
@@ -271,7 +284,13 @@ export function decide(snap: Snapshot): Step {
 			report =
 				st.batch.status === "landing"
 					? { state: "landing", summary: `landing with batch ${st.batch.id}` }
-					: { state: "testing", summary: `testing in batch ${st.batch.id}` };
+					: {
+							state: "testing",
+							summary: stalledBatch
+								? `batch ${st.batch.id} has waited at least 30 minutes for required checks`
+								: `testing in batch ${st.batch.id}`,
+							...(stalledBatch ? { stalledBatch } : {}),
+						};
 		} else if (position >= 0) {
 			report = {
 				state: "queued",
@@ -305,7 +324,7 @@ export function decide(snap: Snapshot): Step {
 		}
 		// The shadow flag is part of what was reported (it decides how the check
 		// is shown), so a report sent before it existed is sent once more.
-		const fingerprint = `${p.headSha}|${report.state}|${report.summary}|${shadow ? "shadow" : "enforce"}`;
+		const fingerprint = `${p.headSha}|${report.state}|${report.summary}|${shadow ? "shadow" : "enforce"}${report.stalledBatch ? JSON.stringify(report.stalledBatch) : ""}`;
 		if (st.reported[key] === fingerprint) continue;
 		st.reported[key] = fingerprint;
 		actions.push({ type: "report", number: p.number, headSha: p.headSha, ...report, shadow });

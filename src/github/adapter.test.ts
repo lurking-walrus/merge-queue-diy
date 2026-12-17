@@ -226,6 +226,7 @@ describe("readChecks", () => {
 		expect(await gh.readChecks(sha, ["lint", "never-reported"])).toEqual({
 			state: "pending",
 			failed: [],
+			pending: ["never-reported"],
 		});
 
 		fake.now += 10;
@@ -233,6 +234,20 @@ describe("readChecks", () => {
 		expect(await gh.readChecks(sha, ["lint", "never-reported"])).toEqual({
 			state: "failure",
 			failed: ["lint"],
+		});
+	});
+
+	it("waits for a required run even when its skipped sibling has a newer timestamp", async () => {
+		const { fake, gh } = world({ ci: () => ({}) });
+		const sha = fake.mainSha();
+		fake.addCheckRun(sha, "migration", null);
+		fake.now += 10;
+		fake.addCheckRun(sha, "migration", "skipped");
+
+		expect(await gh.readChecks(sha, ["migration"])).toEqual({
+			state: "pending",
+			failed: [],
+			pending: ["migration"],
 		});
 	});
 
@@ -246,6 +261,7 @@ describe("readChecks", () => {
 		expect(await gh.readChecks(sha, ["job-0", "job-119", "slow"])).toEqual({
 			state: "pending",
 			failed: [],
+			pending: ["slow"],
 		});
 		expect(await gh.readChecks(sha, ["job-119", "late"])).toEqual({
 			state: "failure",

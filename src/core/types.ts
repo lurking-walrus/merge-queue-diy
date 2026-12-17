@@ -13,6 +13,8 @@ export interface Rollup {
 	state: "pending" | "success" | "failure";
 	/** Names of the checks that failed; empty unless `state` is `failure`. */
 	failed: string[];
+	/** Required checks without a passing or failing result yet. */
+	pending?: string[];
 }
 
 /** An open pull request targeting the queue's base branch, as GitHub reports it. */
@@ -78,6 +80,8 @@ export interface Batch {
 	/** The branch CI runs on. Null for a fast-path landing, which has none. */
 	branch: string | null;
 	status: BatchStatus;
+	/** Epoch seconds, initialized on the first testing reconcile. */
+	testingSince?: number;
 }
 
 export type EjectReason = "conflict" | "checks_failed" | "merge_failed";
@@ -196,6 +200,7 @@ export type Action =
 			headSha: string;
 			state: ReportState;
 			summary: string;
+			stalledBatch?: { sha: string; checks: string[] };
 			/** Shadow mode: informational only, so the check is shown as finished. */
 			shadow: boolean;
 	  }

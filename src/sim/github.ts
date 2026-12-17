@@ -249,7 +249,8 @@ export class SimGitHub implements GitHubPort {
 		const results = this.results.get(sha) ?? {};
 		const failed = names.filter((n) => results[n] === "failure");
 		if (failed.length > 0) return { state: "failure", failed };
-		if (names.some((n) => results[n] === undefined)) return { state: "pending", failed: [] };
+		const pending = names.filter((n) => results[n] === undefined);
+		if (pending.length > 0) return { state: "pending", failed: [], pending };
 		return { state: "success", failed: [] };
 	}
 

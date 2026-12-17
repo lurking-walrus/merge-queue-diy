@@ -113,6 +113,23 @@ describe.each(worlds)("merge queue, end to end against $name", ({ make }) => {
 		expect(store.state.frozen).toBeNull();
 	});
 
+	it("reports a stalled batch and lands it once its checks pass", async () => {
+		const { sim, port, store, cfg } = setup(config({ settle_seconds: 0, pr_checks: [] }));
+		const pr = sim.openPull({ "a.txt": "a" });
+		const first = await reconcile(port, store, cfg, sim.now);
+		expect(first.wakeAfterSeconds).toBe(1800);
+		expect(sim.queueCheck(pr)).toBe("testing in batch 1");
+
+		sim.now += 1800;
+		await reconcile(port, store, cfg, sim.now);
+		expect(sim.queueCheck(pr)).toBe("batch 1 has waited at least 30 minutes for required checks");
+		expect(sim.pullState(pr)).toBe("open");
+
+		sim.finishCi();
+		await reconcile(port, store, cfg, sim.now);
+		expect(sim.pullState(pr)).toBe("merged");
+	});
+
 	it("leaves a landed PR's check reading landed, not landing", async () => {
 		const { sim, port, store, cfg } = setup(config());
 		const a = sim.openPull({ "a.txt": "a" });
