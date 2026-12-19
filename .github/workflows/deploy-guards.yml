@@ -1,0 +1,52 @@
+name: Deploy guards
+
+# Every push to main deploys to production with nobody watching. This check
+# stops a pull request that would let an unattended deploy print a secret (a
+# Lambda environment, a secret value, a private key) into the Actions log. It
+# is cheap, runs on every pull request with no path filter, and reruns when a
+# label is added or removed.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Every push to main deploys with nobody watching, so a secret printed by a
+  # deploy step lands in a log nobody reviews first.
+  deploy-log-secrets:
+    name: Deploy logs print no secrets
+    # Public repository: GitHub-hosted runners are free.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check scripts and workflows for calls that print secrets
+        run: bash scripts/check-deploy-logs.sh
+
+      - name: Test the deploy log guard
+        run: bash scripts/guard-deploy-log.test.sh scripts/guard-deploy-log.sh
+
+      # Fail a workflow whose AWS deploy step (sst deploy, unlock, remove,
+      # refresh or secret) does not go through scripts/guard-deploy-log.sh.
+      - name: Run every AWS deploy step through the log guard
+        run: |
+          set -euo pipefail
+          hits="$(grep -nE '(pnpm|npx)( exec)? sst (deploy|unlock|remove|refresh|secret)([[:space:]]|$)' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | grep -v 'guard-deploy-log\.sh' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+          if [ -z "$hits" ]; then
+            echo "Every AWS deploy step runs through scripts/guard-deploy-log.sh."
+            exit 0
+          fi
+          while IFS=: read -r file line _; do
+            echo "::error file=${file},line=${line},title=Deploy step without the log guard::Run this step as ./scripts/guard-deploy-log.sh <command>, so output that carries a secret is withheld and fails the deploy."
+          done <<<"$hits"
+          exit 1
