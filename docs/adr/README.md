@@ -58,5 +58,6 @@ Each record uses a short [MADR](https://adr.github.io/madr/)-style template:
 | [0024](./0024-e2e-local-only.md) | Run Playwright E2E locally, never in GitHub Actions | Superseded by ADR-0026 |
 | [0025](./0025-typescript-7.md) | TypeScript 7 (native compiler) and its tsconfig conventions | Accepted |
 | [0026](./0026-merge-queue-service-architecture.md) | Merge queue as an event-driven Lambda service, not a Next.js app | Accepted |
-| [0027](./0027-wake-ups-and-queue-fan-out.md) | Wake-ups through EventBridge Scheduler; "every base" pokes are only fanned out | Accepted |
+| [0027](./0027-wake-ups-and-queue-fan-out.md) | Wake-ups through EventBridge Scheduler; "every base" pokes are only fanned out | Accepted (sweep paragraph superseded by ADR-0029) |
 | [0028](./0028-package-manager-pnpm-12.md) | Pin pnpm 12.x via `packageManager` | Proposed |
+| [0029](./0029-sweep-pokes-each-repository-once.md) | The sweep pokes each repository once | Accepted |

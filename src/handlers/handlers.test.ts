@@ -450,15 +450,22 @@ describe("reconcile handler", () => {
 		expect(w.logs.filter((l) => l.msg === "coalesced")).toHaveLength(2);
 	});
 
-	it("sweeps every stored queue, and every repository once for new bases", async () => {
+	it("sweeps each repository with a stored queue once, and the fan-out reaches every queue", async () => {
 		const w = reconcileWorld();
+		w.fake.openPull({ "a.txt": "a" });
 		for (const base of ["main", "release"]) {
 			const s = w.table.queue({ owner: FAKE_OWNER, repo: FAKE_REPO, base }, 42);
 			await s.save(await s.load());
 		}
-		expect(await sweep(w.deps)).toBe(3);
-		expect(w.sent.map((m) => m.base).sort()).toEqual(["main", "release", null].sort());
-		expect(new Set(w.sent.map((m) => m.id))).toEqual(new Set([`sweep:${w.fake.now}`]));
+		expect(await sweep(w.deps)).toBe(1);
+		expect(w.sent).toEqual([w.poke({ base: null, id: `sweep:${w.fake.now}` })]);
+
+		const fanned = w.sent.splice(0);
+		await handleMessage(w.deps, fanned[0] as QueueMessage);
+		expect(w.sent.map((m) => [m.base, m.id]).sort()).toEqual([
+			["main", `sweep:${w.fake.now}>main`],
+			["release", `sweep:${w.fake.now}>release`],
+		]);
 	});
 });
 
