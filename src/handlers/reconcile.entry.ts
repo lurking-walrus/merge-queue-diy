@@ -8,10 +8,10 @@ import { SchedulerClient } from "@aws-sdk/client-scheduler";
 import { SQSClient } from "@aws-sdk/client-sqs";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import { loadReconcileEnv } from "../env";
-import { repositoryOctokit } from "../github/octokit";
+import { cachedRepositoryOctokit } from "../github/octokit";
 import { DynamoQueueTable } from "../store/dynamo";
 import { SchedulerWaker, SqsOutbox } from "./aws";
-import { createReconcileHandler, type ReconcileDeps, sweep } from "./reconcile";
+import { createReconcileHandler, MissingConfigCache, type ReconcileDeps, sweep } from "./reconcile";
 import { withLinkedSecrets } from "./secrets";
 
 let deps: ReconcileDeps | undefined;
@@ -22,12 +22,13 @@ function build(): ReconcileDeps {
 	);
 	const now = () => Math.floor(Date.now() / 1000);
 	const outbox = new SqsOutbox(new SQSClient({}), env.queueUrl);
+	const github = cachedRepositoryOctokit({ appId: env.appId, privateKey: env.privateKey }, now);
 	return {
 		appId: Number(env.appId),
 		allowedOwners: env.allowedOwners,
 		table: new DynamoQueueTable(new DynamoDBClient({}), env.table),
-		github: (installationId, repo) =>
-			repositoryOctokit({ appId: env.appId, privateKey: env.privateKey }, installationId, repo),
+		github,
+		configCache: new MissingConfigCache(now),
 		outbox,
 		waker: new SchedulerWaker(new SchedulerClient({}), outbox, {
 			queueArn: env.queueArn,

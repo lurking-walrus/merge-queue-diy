@@ -24,20 +24,58 @@ export interface AppCredentials {
 
 /**
  * Mint an installation token scoped to exactly one repository and return a
- * client that uses it. The token lives only in the returned client, for the
- * length of one reconcile; it is never stored or logged.
+ * client that uses it. The token lives only in the returned client; it is
+ * never stored or logged.
  */
 export async function repositoryOctokit(
 	creds: AppCredentials,
 	installationId: number,
 	repo: string,
 ): Promise<Kit> {
+	const { token } = await mintToken(creds, installationId, repo);
+	return new QueueOctokit({ auth: token });
+}
+
+async function mintToken(
+	creds: AppCredentials,
+	installationId: number,
+	repo: string,
+): Promise<{ token: string; expiresAt: number }> {
 	const app = new App({ appId: creds.appId, privateKey: creds.privateKey, Octokit: QueueOctokit });
 	const { data } = await app.octokit.request(
 		"POST /app/installations/{installation_id}/access_tokens",
 		{ installation_id: installationId, repositories: [repo] },
 	);
-	return new QueueOctokit({ auth: data.token });
+	return { token: data.token, expiresAt: Math.floor(Date.parse(data.expires_at) / 1000) };
+}
+
+/** A cached token is handed out only while it has at least this long left. */
+export const TOKEN_REUSE_MARGIN_SECONDS = 15 * 60;
+
+/**
+ * `repositoryOctokit`, reusing a repository's token across messages while it
+ * has at least TOKEN_REUSE_MARGIN_SECONDS left (GitHub issues them for an
+ * hour). Minting one is a signed request to GitHub, and it used to be paid on
+ * every message: most of a reconcile that ends `idle` or `disabled`.
+ *
+ * The cache is this process's memory only: never written anywhere, never
+ * logged, gone with the container. Each token is still scoped to one
+ * repository, so a cached token can reach nothing an uncached one could not.
+ */
+export function cachedRepositoryOctokit(
+	creds: AppCredentials,
+	now: () => number,
+): (installationId: number, repo: string) => Promise<Kit> {
+	const tokens = new Map<string, { token: string; expiresAt: number }>();
+	return async (installationId, repo) => {
+		const key = `${installationId}/${repo.toLowerCase()}`;
+		let entry = tokens.get(key);
+		if (!entry || entry.expiresAt - now() < TOKEN_REUSE_MARGIN_SECONDS) {
+			entry = await mintToken(creds, installationId, repo);
+			tokens.set(key, entry);
+		}
+		return new QueueOctokit({ auth: entry.token });
+	};
 }
 
 /** HTTP status of an Octokit `RequestError`, or undefined for anything else. */
