@@ -15,7 +15,7 @@ import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import { applyCommand } from "../core/decide";
 import { type Command, isIdle, type QueueState } from "../core/types";
 import { RestGitHub } from "../github/adapter";
-import { loadRepoConfig } from "../github/config";
+import { type ConfigResult, loadRepoConfig } from "../github/config";
 import type { Kit } from "../github/octokit";
 import type { QueueStore } from "../ports";
 import { reconcile } from "../reconcile";
@@ -43,6 +43,40 @@ export interface ReconcileDeps {
 	/** Epoch seconds. */
 	now(): number;
 	log(line: Record<string, unknown>): void;
+	/** Remembers repositories with no config file for a few minutes; see MissingConfigCache. */
+	configCache?: MissingConfigCache;
+}
+
+/** How long "this repository has no `.github/merge-queue.yml`" is believed without asking again. */
+export const MISSING_CONFIG_TTL_SECONDS = 5 * 60;
+
+/**
+ * Most repositories the App is installed on have no queue, yet every finished
+ * check in them is a poke. Asking GitHub for the config file each time was most
+ * of what those pokes cost. Only a MISSING file is remembered, and only for
+ * MISSING_CONFIG_TTL_SECONDS: a repository that adds one is picked up within
+ * that long, and a present or invalid file is always read fresh.
+ */
+export class MissingConfigCache {
+	private readonly missingUntil = new Map<string, number>();
+	constructor(private readonly now: () => number) {}
+
+	async load(kit: Kit, owner: string, repo: string): Promise<ConfigResult> {
+		const key = `${owner}/${repo}`.toLowerCase();
+		const until = this.missingUntil.get(key);
+		if (until !== undefined && until > this.now()) return { kind: "missing" };
+		const config = await loadRepoConfig(kit, owner, repo);
+		if (config.kind === "missing")
+			this.missingUntil.set(key, this.now() + MISSING_CONFIG_TTL_SECONDS);
+		else this.missingUntil.delete(key);
+		return config;
+	}
+}
+
+function repoConfig(deps: ReconcileDeps, kit: Kit, owner: string, repo: string) {
+	return deps.configCache
+		? deps.configCache.load(kit, owner, repo)
+		: loadRepoConfig(kit, owner, repo);
 }
 
 export interface Outcome {
@@ -60,7 +94,15 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 	// Ingest already filtered owners; a scheduled or hand-sent message gets the same check.
 	if (!deps.allowedOwners.includes(m.owner.toLowerCase())) return { kind: "not-allowed" };
 	const kit = await deps.github(m.installationId, m.repo);
-	if (m.base === null) return fanOut(deps, kit, m);
+	if (m.base === null) {
+		// A repository without a queue has nothing to fan out to: settle it here,
+		// before listing its PRs and sending a poke per base that would each find
+		// the same missing file.
+		if ((await repoConfig(deps, kit, m.owner, m.repo)).kind === "missing") {
+			return { kind: "disabled" };
+		}
+		return fanOut(deps, kit, m);
+	}
 
 	const base = m.base;
 	const key = { owner: m.owner, repo: m.repo, base };
@@ -85,7 +127,7 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 		}
 	}
 
-	const config = await loadRepoConfig(kit, m.owner, m.repo);
+	const config = await repoConfig(deps, kit, m.owner, m.repo);
 	if (config.kind === "missing") return { kind: "disabled" };
 	const port = new RestGitHub({
 		octokit: kit,
@@ -188,9 +230,14 @@ export async function sweep(deps: ReconcileDeps): Promise<number> {
 export function createReconcileHandler(deps: ReconcileDeps) {
 	return async (event: SQSEvent): Promise<SQSBatchResponse> => {
 		const failures: SQSBatchResponse["batchItemFailures"] = [];
+		const superseded = supersededInBatch(event.Records);
 		for (const record of event.Records) {
 			if (failures.length > 0) {
 				failures.push({ itemIdentifier: record.messageId });
+				continue;
+			}
+			if (superseded.has(record.messageId)) {
+				deps.log({ level: "info", msg: "coalesced", messageId: record.messageId });
 				continue;
 			}
 			let m: QueueMessage;
@@ -224,4 +271,44 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 		}
 		return { batchItemFailures: failures };
 	};
+}
+
+/**
+ * Messages a later message in the same batch makes redundant.
+ *
+ * A poke without a command only says "look at this queue"; the reconcile
+ * re-reads everything from GitHub. So when a later poke in the batch names the
+ * same queue and also carries no command, looking now and looking again a
+ * moment later can only differ in that the later look sees newer state, and the
+ * earlier one is skipped. A burst of finished checks after one push used to
+ * reconcile the same queue once per check.
+ *
+ * Commands are never skipped and never make anything else skippable: a
+ * `/queue` names one PR's base, so it cannot stand in for a look at every base.
+ * A skipped message is acknowledged; if the later one fails, it alone is
+ * redelivered, and its reconcile covers both.
+ */
+export function supersededInBatch(records: SQSEvent["Records"]): Set<string> {
+	const skip = new Set<string>();
+	const lastLook = new Map<string, string>();
+	for (let i = records.length - 1; i >= 0; i--) {
+		const record = records[i];
+		if (!record) continue;
+		let m: QueueMessage;
+		try {
+			m = JSON.parse(record.body) as QueueMessage;
+		} catch {
+			continue;
+		}
+		if (m.command) continue;
+		const key = JSON.stringify([
+			m.installationId,
+			m.owner.toLowerCase(),
+			m.repo.toLowerCase(),
+			m.base,
+		]);
+		if (lastLook.has(key)) skip.add(record.messageId);
+		else lastLook.set(key, record.messageId);
+	}
+	return skip;
 }

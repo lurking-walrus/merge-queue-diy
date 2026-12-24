@@ -18,7 +18,15 @@ import { memoryDynamo } from "../store/testing";
 import { atExpression, SchedulerWaker, SqsOutbox, scheduleName } from "./aws";
 import { createIngestHandler } from "./ingest";
 import { deduplicationId, messageGroupId, type QueueMessage } from "./messages";
-import { createReconcileHandler, handleMessage, type ReconcileDeps, sweep } from "./reconcile";
+import {
+	createReconcileHandler,
+	handleMessage,
+	MISSING_CONFIG_TTL_SECONDS,
+	MissingConfigCache,
+	type ReconcileDeps,
+	supersededInBatch,
+	sweep,
+} from "./reconcile";
 
 const github = interceptGitHub();
 beforeAll(() => github.server.listen({ onUnhandledFrame: "error" }));
@@ -383,7 +391,7 @@ describe("reconcile handler", () => {
 			Records: [
 				record("bad-json", "{"),
 				record("fails", JSON.stringify(w.poke())),
-				record("after", JSON.stringify(w.poke({ id: "webhook:d9" }))),
+				record("after", JSON.stringify(w.poke({ base: "release", id: "webhook:d9" }))),
 			],
 		});
 		expect(res.batchItemFailures).toEqual([
@@ -391,6 +399,55 @@ describe("reconcile handler", () => {
 			{ itemIdentifier: "after" },
 		]);
 		expect(JSON.stringify(w.logs)).not.toContain("test-token");
+	});
+
+	it("does not fan out for a repository without a config file", async () => {
+		const w = reconcileWorld(null);
+		w.fake.openPull({ "a.txt": "a" });
+		expect(await handleMessage(w.deps, w.poke({ base: null, id: "webhook:d4" }))).toEqual({
+			kind: "disabled",
+		});
+		expect(w.sent).toEqual([]);
+		expect(w.fake.requests.some((r) => r.startsWith("GET /pulls"))).toBe(false);
+	});
+
+	it("remembers a missing config file for a few minutes, and only a missing one", async () => {
+		const w = reconcileWorld(null);
+		w.fake.openPull({ "a.txt": "a" });
+		const deps = { ...w.deps, configCache: new MissingConfigCache(() => w.fake.now) };
+		expect((await handleMessage(deps, w.poke({ base: null }))).kind).toBe("disabled");
+		const asked = w.fake.requests.length;
+
+		w.fake.files.set(CONFIG_PATH, "mode: enforce\nrequired_checks: [ci]\n");
+		expect((await handleMessage(deps, w.poke({ base: null }))).kind).toBe("disabled");
+		expect(w.fake.requests.length).toBe(asked); // believed without asking GitHub again
+
+		w.fake.now += MISSING_CONFIG_TTL_SECONDS + 1;
+		expect((await handleMessage(deps, w.poke({ base: null }))).kind).toBe("fanned-out");
+	});
+
+	it("reconciles a queue once for a burst of pokes in one batch, keeping commands", async () => {
+		const w = reconcileWorld();
+		const pr = w.fake.openPull({ "a.txt": "a" });
+		w.fake.finishCi();
+		const handler = createReconcileHandler(w.deps);
+		const record = (id: string, m: QueueMessage) =>
+			({ messageId: id, body: JSON.stringify(m) }) as SQSEvent["Records"][number];
+		const queueCmd = { kind: "queue" as const, number: pr };
+		const records = [
+			record("look-1", w.poke({ id: "webhook:a" })),
+			record("look-2", w.poke({ id: "webhook:b" })),
+			record("cmd", w.poke({ id: "webhook:c", command: queueCmd })),
+			record("other-base", w.poke({ base: "release", id: "webhook:d" })),
+			record("look-3", w.poke({ id: "webhook:e" })),
+		];
+		expect([...supersededInBatch(records)].sort()).toEqual(["look-1", "look-2"]);
+
+		const res = await handler({ Records: records });
+		expect(res.batchItemFailures).toEqual([]);
+		const handled = w.logs.filter((l) => l.msg === "reconcile").map((l) => l.trigger);
+		expect(handled).toHaveLength(3);
+		expect(w.logs.filter((l) => l.msg === "coalesced")).toHaveLength(2);
 	});
 
 	it("sweeps every stored queue, and every repository once for new bases", async () => {

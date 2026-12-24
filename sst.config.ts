@@ -155,7 +155,9 @@ export default $config({
 		const reconcile = new sst.aws.Function("Reconcile", {
 			handler: "src/handlers/reconcile.entry.handler",
 			timeout: "90 seconds",
-			memory: "512 MB",
+			// Almost all of a reconcile is waiting on GitHub, and Lambda bills
+			// memory x duration: 512 MB used most of the account's free compute.
+			memory: "256 MB",
 			// The app private key is linked here and nowhere else.
 			link: [privateKey, table, pokes],
 			environment: {

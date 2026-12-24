@@ -6,7 +6,12 @@ import type { Action } from "../core/types";
 import { renderEjection } from "./adapter";
 import { CONFIG_PATH, loadRepoConfig, parseConfigText } from "./config";
 import { FAKE_OWNER, FAKE_REPO, FakeGitHub } from "./fake";
-import { QueueOctokit, repositoryOctokit } from "./octokit";
+import {
+	cachedRepositoryOctokit,
+	QueueOctokit,
+	repositoryOctokit,
+	TOKEN_REUSE_MARGIN_SECONDS,
+} from "./octokit";
 import { API, adapterFor, interceptGitHub } from "./testing";
 
 type ActionOf<T extends Action["type"]> = Extract<Action, { type: T }>;
@@ -81,6 +86,26 @@ describe("authentication", () => {
 		// The token request is signed with a JWT (three base64url segments), not a token.
 		expect(fake.tokenRequests[0]?.authorization).toMatch(/^bearer [\w-]+\.[\w-]+\.[\w-]+$/);
 		expect(seen).toBe("token ghs_fake_installation_token");
+	});
+});
+
+describe("token cache", () => {
+	it("reuses a repository's token until it nears expiry, and keeps repositories apart", async () => {
+		const { fake } = world();
+		const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+		const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+		const github = cachedRepositoryOctokit({ appId: "12345", privateKey: pem }, () => fake.now);
+
+		await github(99, FAKE_REPO);
+		await github(99, FAKE_REPO);
+		expect(fake.tokenRequests).toHaveLength(1);
+
+		await github(99, "another-repo");
+		expect(fake.tokenRequests).toHaveLength(2);
+
+		fake.now += 3600 - TOKEN_REUSE_MARGIN_SECONDS + 1;
+		await github(99, FAKE_REPO);
+		expect(fake.tokenRequests).toHaveLength(3);
 	});
 });
 
