@@ -195,22 +195,19 @@ async function fanOut(deps: ReconcileDeps, kit: Kit, m: QueueMessage): Promise<O
 	return { kind: "fanned-out", bases: [...bases] };
 }
 
-/** Every 10 minutes: look at every known queue, in case a webhook was missed. */
+/**
+ * Every 10 minutes: look at every known queue, in case a webhook was missed.
+ *
+ * One "every base" poke per repository with a stored queue. Its fan-out sends
+ * a poke to each stored base and each base with an open PR, so every known
+ * queue is still looked at, once. The sweep used to poke each stored queue
+ * directly as well, which reconciled every queue twice per sweep: in December
+ * 2026 that duplicate was about a third of the function's compute.
+ */
 export async function sweep(deps: ReconcileDeps): Promise<number> {
 	const id = `sweep:${deps.now()}`;
-	const queues = await deps.table.all();
 	const repos = new Map<string, StoredQueue>();
-	for (const q of queues) {
-		await deps.outbox.send({
-			installationId: q.installationId,
-			owner: q.owner,
-			repo: q.repo,
-			base: q.base,
-			id,
-		});
-		repos.set(`${q.owner}/${q.repo}`.toLowerCase(), q);
-	}
-	// And once per repository for "every base", which also finds bases with new PRs.
+	for (const q of await deps.table.all()) repos.set(`${q.owner}/${q.repo}`.toLowerCase(), q);
 	for (const q of repos.values()) {
 		await deps.outbox.send({
 			installationId: q.installationId,
@@ -220,7 +217,7 @@ export async function sweep(deps: ReconcileDeps): Promise<number> {
 			id,
 		});
 	}
-	return queues.length + repos.size;
+	return repos.size;
 }
 
 /**
