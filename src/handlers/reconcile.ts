@@ -9,18 +9,22 @@
  * Failure handling is the core's: state is saved before effects run and
  * every effect is safe to repeat, so a message that throws is simply left for
  * SQS to redeliver. Nothing here retries GitHub calls.
+ *
+ * A message that could never succeed (its repository was renamed or left the
+ * installation, or its base branch was deleted) is settled instead of thrown:
+ * the sweep would otherwise send it again for ever.
  */
 
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import { applyCommand } from "../core/decide";
 import { type Command, isIdle, type QueueState } from "../core/types";
-import { RestGitHub } from "../github/adapter";
+import { BaseBranchMissing, RestGitHub } from "../github/adapter";
 import { type ConfigResult, loadRepoConfig } from "../github/config";
-import type { Kit } from "../github/octokit";
+import { httpStatus, type Kit } from "../github/octokit";
 import type { QueueStore } from "../ports";
 import { reconcile } from "../reconcile";
 import { type QueueKey, type StoredQueue, VersionConflict } from "../store/dynamo";
-import { reconcileLogLine } from "./log";
+import { errorDetail, reconcileLogLine } from "./log";
 import type { Outbox, QueueMessage, Waker } from "./messages";
 
 /** A version conflict means a concurrent attempt; re-running a couple of times settles it. */
@@ -38,6 +42,8 @@ export interface ReconcileDeps {
 	table: QueueTable;
 	/** A client authenticated for exactly this repository. */
 	github(installationId: number, repo: string): Promise<Kit>;
+	/** The repository's `owner/name` today, null if the installation cannot see it. */
+	currentName(installationId: number, owner: string, repo: string): Promise<string | null>;
 	outbox: Outbox;
 	waker: Waker;
 	/** Epoch seconds. */
@@ -80,7 +86,20 @@ function repoConfig(deps: ReconcileDeps, kit: Kit, owner: string, repo: string) 
 }
 
 export interface Outcome {
-	kind: "reconciled" | "fanned-out" | "idle" | "disabled" | "invalid-config" | "not-allowed";
+	kind:
+		| "reconciled"
+		| "fanned-out"
+		| "idle"
+		| "disabled"
+		| "invalid-config"
+		| "not-allowed"
+		| "renamed"
+		| "unreachable"
+		| "base-deleted";
+	/** The repository's new `owner/name`, when `renamed`. */
+	renamedTo?: string;
+	/** Why GitHub refused, when `unreachable`. */
+	error?: string;
 	wakeAfterSeconds?: number | null;
 	bases?: string[];
 	/** Effects executed, by type. */
@@ -93,7 +112,12 @@ export interface Outcome {
 export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promise<Outcome> {
 	// Ingest already filtered owners; a scheduled or hand-sent message gets the same check.
 	if (!deps.allowedOwners.includes(m.owner.toLowerCase())) return { kind: "not-allowed" };
-	const kit = await deps.github(m.installationId, m.repo);
+	let kit: Kit;
+	try {
+		kit = await deps.github(m.installationId, m.repo);
+	} catch (e) {
+		return tokenRefused(deps, m, e);
+	}
 	if (m.base === null) {
 		// A repository without a queue has nothing to fan out to: settle it here,
 		// before listing its PRs and sending a poke per base that would each find
@@ -167,9 +191,74 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 		} catch (e) {
 			// Someone else wrote this queue meanwhile: reload and decide again, never overwrite.
 			if (e instanceof VersionConflict && attempt < MAX_ATTEMPTS) continue;
+			if (e instanceof BaseBranchMissing) return baseDeleted(deps, kit, port, m, base, e);
 			throw e;
 		}
 	}
+}
+
+/**
+ * No token for this repository. Only two refusals are final: 404 (the
+ * installation is gone) and 422 (it has no repository of this name). Anything
+ * else is thrown, so SQS redelivers. Stored state is forgotten only when the
+ * repository is known to answer to another name.
+ */
+async function tokenRefused(deps: ReconcileDeps, m: QueueMessage, e: unknown): Promise<Outcome> {
+	const status = httpStatus(e);
+	if (status !== 404 && status !== 422) throw e;
+	const unreachable: Outcome = { kind: "unreachable", error: errorDetail(e) };
+	if (status === 404) return unreachable;
+	const name = await deps.currentName(m.installationId, m.owner, m.repo);
+	if (name === null) return unreachable;
+	// Reachable under this very name: whatever refused the token may pass.
+	if (name.toLowerCase() === `${m.owner}/${m.repo}`.toLowerCase()) throw e;
+
+	if (m.base !== null) {
+		await forgetQueue(deps, m, m.base);
+		return { kind: "renamed", renamedTo: name };
+	}
+	// State is only touched from its own message group (ADR-0027).
+	const bases = await deps.table.bases(m.owner, m.repo);
+	for (const base of bases) {
+		await deps.outbox.send({ ...m, command: undefined, base, id: `${m.id}>${base}` });
+	}
+	return { kind: "renamed", renamedTo: name, bases };
+}
+
+/**
+ * The base branch is gone. With no open PR targeting it there is nothing left
+ * to queue: drop the batch in flight, if any, and forget the queue.
+ */
+async function baseDeleted(
+	deps: ReconcileDeps,
+	kit: Kit,
+	port: RestGitHub,
+	m: QueueMessage,
+	base: string,
+	cause: BaseBranchMissing,
+): Promise<Outcome> {
+	const at = { owner: m.owner, repo: m.repo };
+	const { data: open } = await kit.rest.pulls.list({ ...at, state: "open", base, per_page: 1 });
+	if (open.length > 0) throw cause;
+	await forgetQueue(deps, m, base, async ({ batch }) => {
+		if (batch?.sha) await port.cancelRuns(batch.sha);
+		if (batch?.branch) await port.deleteBranch(batch.branch);
+	});
+	return { kind: "base-deleted" };
+}
+
+/** A frozen queue is kept: only a human clears that. */
+async function forgetQueue(
+	deps: ReconcileDeps,
+	m: QueueMessage,
+	base: string,
+	before?: (state: QueueState) => Promise<void>,
+): Promise<void> {
+	const store = deps.table.queue({ owner: m.owner, repo: m.repo, base }, m.installationId);
+	const state = await store.load();
+	if (state.frozen !== null) return;
+	await before?.(state);
+	await store.discard();
 }
 
 async function applyStoredCommand(store: QueueStore, command: Command): Promise<void> {
@@ -221,22 +310,24 @@ export async function sweep(deps: ReconcileDeps): Promise<number> {
 }
 
 /**
- * Process a batch in order. On a failure, that message and every later one
- * are reported back to SQS, which FIFO requires to keep ordering.
+ * Process a batch in order. After a failure, that message and every later one
+ * in the same message group are reported back to SQS, which FIFO requires to
+ * keep ordering. Other groups carry on: handing theirs back too would use up
+ * their receives on another queue's failure until they were dead-lettered.
  */
 export function createReconcileHandler(deps: ReconcileDeps) {
 	return async (event: SQSEvent): Promise<SQSBatchResponse> => {
-		const failures: SQSBatchResponse["batchItemFailures"] = [];
+		const failed = new Set<string>();
+		const failedGroups = new Set<string>();
 		const superseded = supersededInBatch(event.Records);
 		for (const record of event.Records) {
-			if (failures.length > 0) {
-				failures.push({ itemIdentifier: record.messageId });
+			// Unknown group: treated as one group, the cautious reading.
+			const group = record.attributes?.MessageGroupId ?? "";
+			if (failedGroups.has(group)) {
+				failed.add(record.messageId);
 				continue;
 			}
-			if (superseded.has(record.messageId)) {
-				deps.log({ level: "info", msg: "coalesced", messageId: record.messageId });
-				continue;
-			}
+			if (superseded.has(record.messageId)) continue;
 			let m: QueueMessage;
 			try {
 				m = JSON.parse(record.body) as QueueMessage;
@@ -260,13 +351,25 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 					repo: `${m.owner}/${m.repo}`,
 					base: m.base,
 					error: e instanceof Error ? e.name : "unknown",
-					status: typeof e === "object" && e !== null && "status" in e ? e.status : undefined,
+					status: httpStatus(e),
+					detail: errorDetail(e),
+					receiveCount: Number(record.attributes?.ApproximateReceiveCount) || undefined,
 					durationMs: Math.round(performance.now() - started),
 				});
-				failures.push({ itemIdentifier: record.messageId });
+				failed.add(record.messageId);
+				failedGroups.add(group);
 			}
 		}
-		return { batchItemFailures: failures };
+		// A skipped message is done only if the one standing in for it is.
+		for (const [messageId, by] of superseded) {
+			if (failed.has(by)) failed.add(messageId);
+			else if (!failed.has(messageId)) deps.log({ level: "info", msg: "coalesced", messageId });
+		}
+		return {
+			batchItemFailures: event.Records.filter((r) => failed.has(r.messageId)).map((r) => ({
+				itemIdentifier: r.messageId,
+			})),
+		};
 	};
 }
 
@@ -282,11 +385,11 @@ export function createReconcileHandler(deps: ReconcileDeps) {
  *
  * Commands are never skipped and never make anything else skippable: a
  * `/queue` names one PR's base, so it cannot stand in for a look at every base.
- * A skipped message is acknowledged; if the later one fails, it alone is
- * redelivered, and its reconcile covers both.
+ * Returns each skipped message's id with the id of the later one covering it.
+ * A skipped message is acknowledged only if that one succeeds.
  */
-export function supersededInBatch(records: SQSEvent["Records"]): Set<string> {
-	const skip = new Set<string>();
+export function supersededInBatch(records: SQSEvent["Records"]): Map<string, string> {
+	const skip = new Map<string, string>();
 	const lastLook = new Map<string, string>();
 	for (let i = records.length - 1; i >= 0; i--) {
 		const record = records[i];
@@ -304,8 +407,9 @@ export function supersededInBatch(records: SQSEvent["Records"]): Set<string> {
 			m.repo.toLowerCase(),
 			m.base,
 		]);
-		if (lastLook.has(key)) skip.add(record.messageId);
-		else lastLook.set(key, record.messageId);
+		const later = lastLook.get(key);
+		if (later === undefined) lastLook.set(key, record.messageId);
+		else skip.set(record.messageId, later);
 	}
 	return skip;
 }

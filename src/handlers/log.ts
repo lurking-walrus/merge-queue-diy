@@ -6,12 +6,34 @@
  * names, numbers, counts and timings.
  */
 
+import { httpMessage, httpStatus } from "../github/octokit";
 import type { QueueMessage } from "./messages";
 import type { Outcome } from "./reconcile";
 
 /** Written on every reconcile of a base branch that has `strict` on, until it is off. */
 export const STRICT_WARNING =
 	"base branch requires branches to be up to date (strict): enforce mode is paused until it is turned off";
+
+const WARNINGS: Partial<Record<Outcome["kind"], string>> = {
+	renamed: "repository was renamed: the queue stored under its old name is forgotten",
+	unreachable: "the installation cannot reach this repository: skipped, stored state kept",
+};
+
+const MAX_DETAIL = 200;
+/** GitHub tokens, JWTs and authorization values. */
+const CREDENTIALS =
+	/gh[a-z]_\w+|github_pat_\w+|eyJ[\w-]+\.[\w-]+\.[\w-]+|(bearer|token) [\w.~+/-]{16,}/gi;
+
+/**
+ * Why something failed, safe to log: GitHub's own message for its errors,
+ * otherwise the error's first line; credentials blanked, length capped. Never
+ * the request, the response body or a payload.
+ */
+export function errorDetail(e: unknown): string {
+	const text =
+		httpStatus(e) !== undefined ? httpMessage(e) : e instanceof Error ? e.message : "unknown";
+	return (text.split("\n", 1)[0] ?? "").replace(CREDENTIALS, "[redacted]").slice(0, MAX_DETAIL);
+}
 
 export interface ReconcileLogLine {
 	/** `warn` when something needs a human, e.g. `strict` on the base branch. */
@@ -28,6 +50,9 @@ export interface ReconcileLogLine {
 	fannedOutTo?: string[];
 	/** A fixed sentence from this file, never data. */
 	warning?: string;
+	renamedTo?: string;
+	/** See {@link errorDetail}. */
+	error?: string;
 	durationMs: number;
 }
 
@@ -41,8 +66,9 @@ export function reconcileLogLine(
 	outcome: Outcome,
 	durationMs: number,
 ): ReconcileLogLine {
+	const warning = outcome.strictChecks ? STRICT_WARNING : WARNINGS[outcome.kind];
 	return {
-		level: outcome.strictChecks ? "warn" : "info",
+		level: warning ? "warn" : "info",
 		msg: "reconcile",
 		repo: `${m.owner}/${m.repo}`,
 		base: m.base,
@@ -56,7 +82,9 @@ export function reconcileLogLine(
 		),
 		wakeAfterSeconds: outcome.wakeAfterSeconds ?? null,
 		...(outcome.bases ? { fannedOutTo: outcome.bases } : {}),
-		...(outcome.strictChecks ? { warning: STRICT_WARNING } : {}),
+		...(warning ? { warning } : {}),
+		...(outcome.renamedTo ? { renamedTo: outcome.renamedTo } : {}),
+		...(outcome.error ? { error: outcome.error } : {}),
 		durationMs: Math.round(durationMs),
 	};
 }

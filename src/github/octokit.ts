@@ -49,6 +49,33 @@ async function mintToken(
 	return { token: data.token, expiresAt: Math.floor(Date.parse(data.expires_at) / 1000) };
 }
 
+/**
+ * The `owner/name` GitHub now gives the repository asked for, or null when the
+ * installation cannot see it. A renamed repository answers to its old name
+ * with a redirect, but no token can be scoped to that name, so this one covers
+ * the installation's repositories and can only read their metadata. Used only
+ * after a scoped token was refused; never cached.
+ */
+export async function currentRepositoryName(
+	creds: AppCredentials,
+	installationId: number,
+	owner: string,
+	repo: string,
+): Promise<string | null> {
+	const app = new App({ appId: creds.appId, privateKey: creds.privateKey, Octokit: QueueOctokit });
+	const { data } = await app.octokit.request(
+		"POST /app/installations/{installation_id}/access_tokens",
+		{ installation_id: installationId, permissions: { metadata: "read" } },
+	);
+	try {
+		const kit = new QueueOctokit({ auth: data.token });
+		return (await kit.rest.repos.get({ owner, repo })).data.full_name;
+	} catch (e) {
+		if (httpStatus(e) === 404) return null;
+		throw e;
+	}
+}
+
 /** A cached token is handed out only while it has at least this long left. */
 export const TOKEN_REUSE_MARGIN_SECONDS = 15 * 60;
 

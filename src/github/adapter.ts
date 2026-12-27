@@ -29,6 +29,14 @@ import { httpMessage, httpStatus, type Kit } from "./octokit";
 
 type ActionOf<T extends Action["type"]> = Extract<Action, { type: T }>;
 
+/** The queue's base branch is not there, e.g. deleted since the queue was stored. */
+export class BaseBranchMissing extends Error {
+	constructor(branch: string) {
+		super(`base branch ${branch} does not exist`);
+		this.name = "BaseBranchMissing";
+	}
+}
+
 /** The one check run this app owns. A ruleset can require it (docs/DESIGN.md §7). */
 export const CHECK_NAME = "merge-queue";
 /** Finds the ejection comment again so a repeat edits it instead of adding another. */
@@ -171,7 +179,7 @@ export class RestGitHub implements GitHubPort {
 
 	async readQueue(config: RepoConfig): Promise<QueueRead> {
 		const baseSha = await this.branchSha(this.baseBranch);
-		if (!baseSha) throw new Error(`base branch ${this.baseBranch} does not exist`);
+		if (!baseSha) throw new BaseBranchMissing(this.baseBranch);
 		// Read even with review_requirements: none, for `strict`.
 		const rules = await this.readBranchRules();
 		const reviewRequirements =
