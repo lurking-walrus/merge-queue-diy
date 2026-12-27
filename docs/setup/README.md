@@ -3,7 +3,7 @@
 Everything here is done by a person with admin rights on the GitHub
 organization and the AWS account. Nothing in this repository creates a GitHub
 App or an AWS resource on its own. The deploy workflow is skipped until you
-set `AWS_DEPLOY_ROLE_ARN`.
+set `AWS_DEPLOY_ENABLED` to `true`.
 
 Placeholders: `<ORG>` is your GitHub organization or user, `<REPO>` a
 repository to queue, `<AWS_ACCOUNT_ID>` and `<AWS_REGION>` your AWS account
