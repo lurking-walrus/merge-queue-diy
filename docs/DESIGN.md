@@ -301,7 +301,7 @@ own values; this repository contains names and placeholders only.
 | `GITHUB_APP_ID` | no | deploy environment variable | Identifies the app registration. |
 | `MERGE_QUEUE_ALLOWED_OWNERS` | no | deploy environment variable | Comma-separated org/user logins this deployment serves. Events from any other installation are dropped. |
 | `MERGE_QUEUE_QUEUE_URL`, `MERGE_QUEUE_QUEUE_ARN`, `MERGE_QUEUE_TABLE`, `MERGE_QUEUE_SCHEDULER_ROLE_ARN`, `MERGE_QUEUE_SCHEDULE_GROUP` | no | set by the deploy from the resources it creates | Where pokes, state and wake-ups go. |
-| `AWS_DEPLOY_ROLE_ARN` | no | GitHub Actions *variable* on the protected `production` environment | OIDC role the deploy workflow assumes. No long-lived AWS keys anywhere. |
+| `AWS_DEPLOY_ROLE_ARN` | masked (contains the account id) | GitHub Actions *secret* on the protected `production` environment | OIDC role the deploy workflow assumes. No long-lived AWS keys anywhere. |
 | AWS account id, region | no | implied by the role / SST provider config | Never written into docs or source. |
 
 Rules:
