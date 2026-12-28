@@ -9,7 +9,8 @@ import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import type { LambdaFunctionURLEvent, SQSEvent } from "aws-lambda";
 import { mockClient } from "aws-sdk-client-mock";
 import { HttpResponse, http } from "msw";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { RestGitHub } from "../github/adapter";
 import { CONFIG_PATH } from "../github/config";
 import { FAKE_APP_ID, FAKE_OWNER, FAKE_REPO, FakeGitHub } from "../github/fake";
 import { currentRepositoryName, QueueOctokit } from "../github/octokit";
@@ -306,6 +307,23 @@ describe("reconcile handler", () => {
 		expect(w.wakes).toEqual([
 			{ m: w.poke({ id: `wake:${w.fake.now + 120}` }), at: w.fake.now + 120 },
 		]);
+	});
+
+	it("fails the message when a report cannot be sent, after setting the wake-up", async () => {
+		const w = reconcileWorld("mode: enforce\nrequired_checks: [ci]\nsettle_seconds: 120\n");
+		w.fake.openPull({ "a.txt": "a" });
+		w.fake.finishCi();
+		const report = vi
+			.spyOn(RestGitHub.prototype, "report")
+			.mockRejectedValueOnce(new Error("GitHub said no"));
+
+		await expect(handleMessage(w.deps, w.poke())).rejects.toThrow("GitHub said no");
+		expect(w.wakes).toHaveLength(1);
+
+		// The redelivery sends it.
+		expect(await handleMessage(w.deps, w.poke())).toMatchObject({ actions: { report: 1 } });
+		expect(report).toHaveBeenCalledTimes(2);
+		report.mockRestore();
 	});
 
 	it("does nothing for a repository without a config file", async () => {

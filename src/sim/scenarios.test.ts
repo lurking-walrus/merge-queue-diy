@@ -130,6 +130,69 @@ describe.each(worlds)("merge queue, end to end against $name", ({ make }) => {
 		expect(sim.pullState(pr)).toBe("merged");
 	});
 
+	/** The same port, with the first send matched by `fails` refused. */
+	function refuseOnce(
+		port: GitHubPort,
+		effect: "report" | "comment",
+		fails: (number: number) => boolean,
+	): GitHubPort {
+		let refused = false;
+		return new Proxy(port, {
+			get(target, key) {
+				const value = Reflect.get(target, key);
+				if (typeof value !== "function") return value;
+				return async (...args: unknown[]) => {
+					const number = (args[0] as { number?: number } | undefined)?.number;
+					if (key === effect && !refused && number !== undefined && fails(number)) {
+						refused = true;
+						throw new Error("GitHub said no");
+					}
+					return value.apply(target, args);
+				};
+			},
+		});
+	}
+
+	it("sends a failed report on the next reconcile, and the ones after it at once", async () => {
+		const { sim, port, store, cfg } = setup(config({ settle_seconds: 60 }));
+		const a = sim.openPull({ "a.txt": "a" });
+		const b = sim.openPull({ "b.txt": "b" });
+		sim.finishCi();
+		const flaky = refuseOnce(port, "report", (n) => n === a);
+
+		const first = await reconcile(flaky, store, cfg, sim.now);
+		expect(first.sendError).toBeInstanceOf(Error);
+		expect(sim.queueCheck(a)).toBeUndefined();
+		expect(sim.queueCheck(b)).toBe("queued (#2 of 2)");
+
+		const second = await reconcile(flaky, store, cfg, sim.now);
+		expect(second.sendError).toBeUndefined();
+		expect(second.actions.report).toBe(1);
+		expect(sim.queueCheck(a)).toBe("queued (#1 of 2)");
+
+		expect((await reconcile(flaky, store, cfg, sim.now)).actions.report).toBeUndefined();
+	});
+
+	it("sends a failed ejection comment on the next reconcile, once", async () => {
+		const { sim, port, store, cfg } = setup(config({ pr_checks: [] }), (tree) => ({
+			ci: tree["breaker.txt"] ? "failure" : "success",
+		}));
+		const pr = sim.openPull({ "breaker.txt": "boom" });
+		const flaky = refuseOnce(port, "comment", () => true);
+		await reconcile(flaky, store, cfg, sim.now);
+		sim.finishCi();
+
+		const failed = await reconcile(flaky, store, cfg, sim.now);
+		expect(failed.sendError).toBeInstanceOf(Error);
+		expect(sim.comments).toHaveLength(0);
+
+		await reconcile(flaky, store, cfg, sim.now);
+		expect(sim.comments.map((c) => [c.number, c.payload.reason])).toEqual([[pr, "checks_failed"]]);
+
+		await reconcile(flaky, store, cfg, sim.now);
+		expect(sim.comments).toHaveLength(1);
+	});
+
 	it("leaves a landed PR's check reading landed, not landing", async () => {
 		const { sim, port, store, cfg } = setup(config());
 		const a = sim.openPull({ "a.txt": "a" });

@@ -8,7 +8,8 @@
  *
  * Failure handling is the core's: state is saved before effects run and
  * every effect is safe to repeat, so a message that throws is simply left for
- * SQS to redeliver. Nothing here retries GitHub calls.
+ * SQS to redeliver. That includes a report or comment that could not be sent.
+ * Nothing here retries GitHub calls.
  *
  * A message that could never succeed (its repository was renamed or left the
  * installation, or its base branch was deleted) is settled instead of thrown:
@@ -169,7 +170,7 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 		const store = deps.table.queue(key, m.installationId);
 		try {
 			if (m.command) await applyStoredCommand(store, m.command);
-			const { wakeAfterSeconds, actions, batchId, strictChecks } = await reconcile(
+			const { wakeAfterSeconds, actions, batchId, strictChecks, sendError } = await reconcile(
 				port,
 				store,
 				config.config,
@@ -181,6 +182,8 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 					deps.now() + wakeAfterSeconds,
 				);
 			}
+			// Thrown only now, after the wake-up is set: SQS redelivers, which resends.
+			if (sendError !== undefined) throw sendError;
 			return {
 				kind: "reconciled",
 				wakeAfterSeconds,
