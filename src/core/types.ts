@@ -89,6 +89,8 @@ export type EjectReason = "conflict" | "checks_failed" | "merge_failed";
 export interface Ejection {
 	headSha: string;
 	reason: EjectReason;
+	/** The ejection comment still to be posted. The shell removes it once it is sent. */
+	unsentComment?: Omit<EjectionPayload, "reason">;
 }
 
 /** The persisted state of one queue (one repository + base branch). */
@@ -105,7 +107,10 @@ export interface QueueState {
 	requested: number[];
 	/** PRs taken out by a `/dequeue` comment. */
 	held: number[];
-	/** Last status reported per PR, so unchanged statuses are not re-sent. */
+	/**
+	 * Last status reported per PR, so unchanged statuses are not re-sent. The
+	 * shell stores `""` until a report has been sent, so it is emitted again.
+	 */
 	reported: Record<string, string>;
 	/** Set when landed and tested trees differ. Nothing moves until a human clears it. */
 	frozen: string | null;

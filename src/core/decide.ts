@@ -44,7 +44,11 @@ function eject(
 	reason: EjectReason,
 	payload: Omit<EjectionPayload, "reason">,
 ): void {
-	st.ejected[String(member.number)] = { headSha: member.headSha, reason };
+	st.ejected[String(member.number)] = {
+		headSha: member.headSha,
+		reason,
+		unsentComment: payload,
+	};
 	st.entries = st.entries.filter((e) => e.number !== member.number);
 	actions.push({ type: "comment", number: member.number, payload: { reason, ...payload } });
 }
@@ -328,6 +332,18 @@ export function decide(snap: Snapshot): Step {
 		if (st.reported[key] === fingerprint) continue;
 		st.reported[key] = fingerprint;
 		actions.push({ type: "report", number: p.number, headSha: p.headSha, ...report, shadow });
+	}
+
+	// An ejection comment that did not send is sent again, until the ejection is
+	// forgotten. One decided in this pass is already in the list.
+	if (cfg.mode === "enforce") {
+		for (const [key, { reason, unsentComment }] of Object.entries(st.ejected)) {
+			const number = Number(key);
+			if (!unsentComment || actions.some((a) => a.type === "comment" && a.number === number)) {
+				continue;
+			}
+			actions.push({ type: "comment", number, payload: { reason, ...unsentComment } });
+		}
 	}
 
 	return { state: st, actions, wakeAfterSeconds: wake };

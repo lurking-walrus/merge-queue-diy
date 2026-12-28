@@ -113,6 +113,19 @@ export function httpStatus(e: unknown): number | undefined {
 	return undefined;
 }
 
+/** A 429, or a 403 that says it is a rate limit (primary or secondary). */
+export function isRateLimit(e: unknown): boolean {
+	const status = httpStatus(e);
+	if (status === 429) return true;
+	if (status !== 403) return false;
+	const headers = (e as { response?: { headers?: Record<string, unknown> } }).response?.headers;
+	return (
+		headers?.["retry-after"] !== undefined ||
+		headers?.["x-ratelimit-remaining"] === "0" ||
+		/rate limit|abuse detection/i.test(httpMessage(e))
+	);
+}
+
 /** GitHub's own error message, without request details (which can include headers). */
 export function httpMessage(e: unknown): string {
 	if (typeof e === "object" && e !== null && "response" in e) {

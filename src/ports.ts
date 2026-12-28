@@ -41,9 +41,19 @@ export interface GitHubPort {
 	land(action: ActionOf<"land">): Promise<LandResult>;
 	deleteBranch(branch: string): Promise<void>;
 	cancelRuns(sha: string): Promise<void>;
+	/** Throws {@link SendRefused} when the report can never be taken. */
 	report(action: ActionOf<"report">): Promise<void>;
+	/** Throws {@link SendRefused} when the comment can never be taken. */
 	comment(action: ActionOf<"comment">): Promise<void>;
 	openIssue(action: ActionOf<"openIssue">): Promise<void>;
+}
+
+/** GitHub refused a report or comment for good: sending it again cannot work. */
+export class SendRefused extends Error {
+	constructor(readonly status: number) {
+		super(`GitHub refused the send for good (HTTP ${status})`);
+		this.name = "SendRefused";
+	}
 }
 
 export interface QueueRead {

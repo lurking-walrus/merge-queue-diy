@@ -190,7 +190,11 @@ describe("applyLandResult", () => {
 			treeMatches: null,
 		});
 		expect(step.state.entries).toEqual([]);
-		expect(step.state.ejected["2"]).toEqual({ headSha: "head-2", reason: "merge_failed" });
+		expect(step.state.ejected["2"]).toEqual({
+			headSha: "head-2",
+			reason: "merge_failed",
+			unsentComment: { batch: 7, message: "405 not mergeable" },
+		});
 		expect(step.state.frozen).toBeNull();
 	});
 });
