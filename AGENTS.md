@@ -14,3 +14,9 @@ Quick pointers for any coding agent:
   superseding ADR when you change a decision.
 - **Archive:** `docs/archive/` is historical record, not current truth.
 - **Infrastructure:** read `docs/agent.md` before adding cloud resources.
+
+## AWS access
+
+Never ask the owner to sign in to AWS, and never use a stored access key. Reach AWS through GitHub Actions with OIDC.
+
+This repository is public, and so are its Actions logs. Never commit or print an account ID, role ARN, key or token: keep them in repository secrets.

@@ -24,7 +24,7 @@ variables or `sst.Secret`s; docs and tests use placeholders such as
 | `src/github/` | REST adapter implementing `GitHubPort` (`adapter.ts`), config loader, Octokit auth; `fake.ts` is an HTTP-level fake GitHub for tests | implemented, tested against the fake |
 | `src/store/` | DynamoDB `QueueStore`, one item per queue, version-conditional writes | implemented, tested against a mocked client |
 | `src/handlers/` | Lambda handlers: ingest (Function URL), reconcile (SQS FIFO + sweep), wake-ups via EventBridge Scheduler ([ADR-0027](./docs/adr/0027-wake-ups-and-queue-fan-out.md)) | implemented, tested |
-| `sst.config.ts`, `.github/workflows/deploy.yml` | SST v4 stack and OIDC deploy on push to `main`; skipped until `AWS_DEPLOY_ROLE_ARN` is set | type-checked with `pnpm sst:check`; deployed by one operator from their own private repository, which pins a commit of this one |
+| `sst.config.ts`, `.github/workflows/deploy.yml` | SST v4 stack and OIDC deploy on push to `main`; skipped until `AWS_DEPLOY_ENABLED` is `true` | type-checked with `pnpm sst:check`; deployed by one operator from their own private repository, which pins a commit of this one |
 | `src/cli/` | `pnpm queue:plan <owner>/<repo> <base>`: read-only dry run, `decide()` once, prints actions, executes none (non-GET requests are refused in the client) | implemented, tested; run live read-only |
 | `docs/setup/` | What a human does to go live: App registration, AWS/OIDC, secrets, per-repo config, ruleset | written |
 
@@ -92,3 +92,9 @@ A PreToolUse hook (`.claude/settings.json`) blocks `git commit` unless
 
 Read [`docs/agent.md`](./docs/agent.md) before adding cloud resources. Do not
 provision external or billable resources without explicit authority.
+
+## AWS access
+
+Never ask the owner to sign in to AWS, and never use a stored access key. Reach AWS through GitHub Actions with OIDC.
+
+This repository is public, and so are its Actions logs. Never commit or print an account ID, role ARN, key or token: keep them in repository secrets.

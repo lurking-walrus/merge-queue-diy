@@ -4,13 +4,12 @@ name: Deploy
 # push to main, using GitHub OIDC — there are no AWS access keys anywhere.
 #
 # Does nothing until a human sets it up (docs/setup/README.md): the job is
-# skipped while the AWS_DEPLOY_ROLE_ARN variable is unset. Every `uses:` is
+# skipped unless the AWS_DEPLOY_ENABLED variable is "true". Every `uses:` is
 # pinned to a full commit SHA; this organization rejects unpinned actions.
 #
 # Variables:
-#   AWS_DEPLOY_ROLE_ARN          IAM role trusting this repo's OIDC tokens for the
-#                                `production` environment. A REPOSITORY variable:
-#                                the job-level `if` below is evaluated before the
+#   AWS_DEPLOY_ENABLED           "true" to deploy. A REPOSITORY variable: the
+#                                job-level `if` below is evaluated before the
 #                                environment's own variables are available.
 # and, on the `production` environment (or the repository):
 #   AWS_REGION                   region to deploy into
@@ -19,9 +18,13 @@ name: Deploy
 #                                start with GITHUB_)
 #   MERGE_QUEUE_ALLOWED_OWNERS   comma-separated org/user logins to serve
 #   RESOURCE_OWNER               value for the Owner tag (optional)
+# Secrets on the `production` environment. Both contain the AWS account id, and
+# this repository's Actions logs are public; GitHub masks secrets, not variables:
+#   AWS_DEPLOY_ROLE_ARN          IAM role trusting this repo's OIDC tokens for the
+#                                `production` environment
 #   MERGE_QUEUE_ROLE_BOUNDARY_ARN  permissions boundary for every role the stack
 #                                creates (optional; see sst.config.ts)
-# The two secrets are `sst secret set` values in AWS, not GitHub secrets.
+# The app's own two secrets are `sst secret set` values in AWS, not GitHub secrets.
 
 on:
   push:
@@ -41,7 +44,7 @@ permissions:
 jobs:
   deploy:
     name: Deploy (production)
-    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    if: vars.AWS_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: production
     permissions:
@@ -66,7 +69,8 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          mask-aws-account-id: true
           aws-region: ${{ vars.AWS_REGION }}
 
       - name: Deploy
@@ -75,7 +79,7 @@ jobs:
           GITHUB_APP_ID: ${{ vars.MERGE_QUEUE_APP_ID }}
           MERGE_QUEUE_ALLOWED_OWNERS: ${{ vars.MERGE_QUEUE_ALLOWED_OWNERS }}
           RESOURCE_OWNER: ${{ vars.RESOURCE_OWNER }}
-          MERGE_QUEUE_ROLE_BOUNDARY_ARN: ${{ vars.MERGE_QUEUE_ROLE_BOUNDARY_ARN }}
+          MERGE_QUEUE_ROLE_BOUNDARY_ARN: ${{ secrets.MERGE_QUEUE_ROLE_BOUNDARY_ARN }}
         # scripts/guard-deploy-log.sh withholds any line that carries a Lambda
         # environment or a secret value and fails the step if one appears.
         run: ./scripts/guard-deploy-log.sh pnpm sst deploy --stage production

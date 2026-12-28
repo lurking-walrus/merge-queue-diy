@@ -64,12 +64,13 @@ ideally with required reviewers, then add:
 
 | Name | Where | Value |
 | --- | --- | --- |
-| `AWS_DEPLOY_ROLE_ARN` | **repository** variable | the role above. It has to be a repository variable: the workflow's job-level `if` cannot see environment variables. |
+| `AWS_DEPLOY_ENABLED` | **repository** variable | `true` once the rest is set. It has to be a repository variable: the workflow's job-level `if` cannot see environment variables. |
+| `AWS_DEPLOY_ROLE_ARN` | `production` **secret** | the role above. A secret, because it contains the account id and a public repository's logs show variables. |
 | `AWS_REGION` | `production` variable | `<AWS_REGION>` |
 | `MERGE_QUEUE_APP_ID` | `production` variable | from [github-app.md](./github-app.md). GitHub rejects variable names starting with `GITHUB_`; the workflow passes it to SST as `GITHUB_APP_ID`. |
 | `MERGE_QUEUE_ALLOWED_OWNERS` | `production` variable | `<ORG>`, comma-separated if several |
 | `RESOURCE_OWNER` | `production` variable | optional; the `Owner` tag |
-| `MERGE_QUEUE_ROLE_BOUNDARY_ARN` | `production` variable | optional; a permissions boundary for every role the stack creates |
+| `MERGE_QUEUE_ROLE_BOUNDARY_ARN` | `production` **secret** | optional; a permissions boundary for every role the stack creates |
 | `AUTOMATION_APP_CLIENT_ID`, `AUTOMATION_APP_PRIVATE_KEY` | variable; Actions **and** Dependabot secret | a GitHub App (Contents, Pull requests, Workflows: read/write) whose installation token the auto-merge workflows use, so a merge to `main` triggers the deploy. Set at the org level, or per repository. |
 
 ## 3. The two secrets
