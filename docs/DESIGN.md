@@ -105,6 +105,13 @@ A missed, duplicated, or out-of-order webhook therefore cannot corrupt
 anything; the 10-minute sweep repairs a missed one. This is the property that
 makes the service safe to run on at-least-once delivery.
 
+**Failures.** A message that throws is redelivered, up to five times, then
+dead-lettered; later messages of its group wait, other groups do not. A message
+that could never succeed is settled instead: a queue whose base branch is gone
+with no open PR is forgotten, as is one stored under a renamed repository's old
+name. A repository the installation cannot see is skipped and its state kept.
+A frozen queue is never forgotten.
+
 ```
 src/
   core/         decide(), types, config schema — pure, imports nothing outside core
@@ -347,7 +354,9 @@ This app holds `contents: write` on every repository it is installed on, so:
 - the private key is linked only to the reconcile function; ingest cannot
   read it;
 - installation tokens are minted per reconcile, scoped to the single
-  repository being reconciled, and never logged;
+  repository being reconciled, and never logged. One exception: when GitHub
+  refuses that token because no repository has the name, a metadata-read-only
+  token for the installation is minted to learn whether it was renamed;
 - the app never clones, builds, or executes repository content;
 - only same-repo PRs are queued, so a batch branch exposes secrets to nothing
   that `pull_request` CI on that PR did not already see;

@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import {
 	ConflictException,
 	CreateScheduleCommand,
@@ -8,11 +8,12 @@ import {
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import type { LambdaFunctionURLEvent, SQSEvent } from "aws-lambda";
 import { mockClient } from "aws-sdk-client-mock";
+import { HttpResponse, http } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { CONFIG_PATH } from "../github/config";
 import { FAKE_APP_ID, FAKE_OWNER, FAKE_REPO, FakeGitHub } from "../github/fake";
-import { QueueOctokit } from "../github/octokit";
-import { interceptGitHub } from "../github/testing";
+import { currentRepositoryName, QueueOctokit } from "../github/octokit";
+import { API, interceptGitHub } from "../github/testing";
 import { DynamoQueueTable } from "../store/dynamo";
 import { memoryDynamo } from "../store/testing";
 import { atExpression, SchedulerWaker, SqsOutbox, scheduleName } from "./aws";
@@ -241,6 +242,7 @@ function reconcileWorld(
 		allowedOwners: [FAKE_OWNER],
 		table,
 		github: async () => new QueueOctokit({ auth: "test-token" }),
+		currentName: async () => `${FAKE_OWNER}/${FAKE_REPO}`,
 		outbox: { send: async (m) => void sent.push(m) },
 		waker: { wakeAt: async (m, at) => void wakes.push({ m, at }) },
 		now: () => fake.now,
@@ -276,6 +278,22 @@ describe("reconcile handler", () => {
 			(await w.table.queue({ owner: FAKE_OWNER, repo: FAKE_REPO, base: "main" }, 42).load()).batch
 				?.status,
 		).toBe("testing");
+	});
+
+	it.each([
+		["failing", "failure"],
+		["running", null],
+		["missing", undefined],
+	])("does not batch a PR with a %s required check", async (_, lint) => {
+		const w = reconcileWorld("mode: enforce\nrequired_checks: [ci, lint]\nsettle_seconds: 0\n");
+		const pr = w.fake.openPull({ "a.txt": "a" });
+		w.fake.finishCi(); // `ci` passes
+		if (lint !== undefined) w.fake.addCheckRun(w.fake.headOf(pr), "lint", lint);
+
+		await handleMessage(w.deps, w.poke());
+
+		expect(w.fake.branchNames()).toEqual(["main"]);
+		expect(w.fake.pullState(pr)).toBe("open");
 	});
 
 	it("schedules the wake-up the core asks for", async () => {
@@ -441,7 +459,10 @@ describe("reconcile handler", () => {
 			record("other-base", w.poke({ base: "release", id: "webhook:d" })),
 			record("look-3", w.poke({ id: "webhook:e" })),
 		];
-		expect([...supersededInBatch(records)].sort()).toEqual(["look-1", "look-2"]);
+		expect([...supersededInBatch(records)].sort()).toEqual([
+			["look-1", "look-3"],
+			["look-2", "look-3"],
+		]);
 
 		const res = await handler({ Records: records });
 		expect(res.batchItemFailures).toEqual([]);
@@ -466,6 +487,253 @@ describe("reconcile handler", () => {
 			["main", `sweep:${w.fake.now}>main`],
 			["release", `sweep:${w.fake.now}>release`],
 		]);
+	});
+});
+
+// --- Failures: who else they hold back, and which never come back -----------
+
+const refusal = (status: number, message = "refused") =>
+	Object.assign(new Error(message), { status, response: { data: { message } } });
+
+const rec = (id: string, m: QueueMessage) =>
+	({
+		messageId: id,
+		body: JSON.stringify(m),
+		attributes: { MessageGroupId: messageGroupId(m), ApproximateReceiveCount: "2" },
+	}) as unknown as SQSEvent["Records"][number];
+
+const failedIds = async (deps: ReconcileDeps, records: SQSEvent["Records"]) =>
+	(await createReconcileHandler(deps)({ Records: records })).batchItemFailures.map(
+		(f) => f.itemIdentifier,
+	);
+
+describe("a failing message in a batch", () => {
+	/** `poisoned` can never get a token; every other repository works. */
+	const world = () => {
+		const w = reconcileWorld();
+		const asked: string[] = [];
+		const deps: ReconcileDeps = {
+			...w.deps,
+			github: async (id, repo) => {
+				asked.push(repo);
+				if (repo === "poisoned") throw refusal(502, "Bad Gateway");
+				return w.deps.github(id, repo);
+			},
+		};
+		return { ...w, deps, asked };
+	};
+
+	it("holds back only its own group, so other repositories are still processed", async () => {
+		const w = world();
+		const pr = w.fake.openPull({ "a.txt": "a" });
+		w.fake.finishCi();
+		const records = [
+			rec("poison", w.poke({ repo: "poisoned", base: null, command: { kind: "unfreeze" } })),
+			rec("healthy", w.poke()),
+			rec("poison-later", w.poke({ repo: "poisoned", base: null, id: "webhook:2" })),
+			rec("healthy-too", w.poke({ base: null, id: "webhook:3" })),
+		];
+		expect(await failedIds(w.deps, records)).toEqual(["poison", "poison-later"]);
+		expect(w.asked).toEqual(["poisoned", FAKE_REPO, FAKE_REPO]);
+		expect(w.fake.pullState(pr)).toBe("merged");
+	});
+
+	it("hands back the rest of its group, in order, without processing it", async () => {
+		const w = world();
+		const command = { kind: "dequeue" as const, number: 1 };
+		const bad = (id: string) => rec(id, w.poke({ repo: "poisoned", command, id }));
+		expect(await failedIds(w.deps, [bad("first"), bad("second"), bad("third")])).toEqual([
+			"first",
+			"second",
+			"third",
+		]);
+		expect(w.asked).toEqual(["poisoned"]);
+	});
+
+	it("does not drop a coalesced message whose stand-in was not processed", async () => {
+		const w = world();
+		const at = { repo: "poisoned" };
+		const records = [
+			rec("look", w.poke({ ...at, id: "webhook:a" })),
+			rec("command", w.poke({ ...at, command: { kind: "unfreeze" }, id: "webhook:b" })),
+			rec("stand-in", w.poke({ ...at, id: "webhook:c" })),
+		];
+		expect(await failedIds(w.deps, records)).toEqual(["look", "command", "stand-in"]);
+		expect(w.logs.filter((l) => l.msg === "coalesced")).toEqual([]);
+	});
+
+	it("logs why, without credentials", async () => {
+		const w = reconcileWorld();
+		const deps = {
+			...w.deps,
+			github: async () => {
+				throw new Error("socket hang up for ghs_abcdefghijklmnop\nAuthorization: secret");
+			},
+		};
+		await failedIds(deps, [rec("m", w.poke())]);
+		expect(w.logs[0]).toMatchObject({ detail: "socket hang up for [redacted]", receiveCount: 2 });
+		expect(JSON.stringify(w.logs)).not.toContain("secret");
+	});
+});
+
+describe("a repository that cannot get a token", () => {
+	const OLD = "old-widgets";
+	const key = (base: string, repo = OLD) => ({ owner: FAKE_OWNER, repo, base });
+	/** A queue stored under a name GitHub now refuses with `error`. */
+	const world = async (error: unknown, currentName: () => Promise<string | null>) => {
+		const w = reconcileWorld();
+		const deps: ReconcileDeps = {
+			...w.deps,
+			currentName,
+			github: async (id, repo) => {
+				if (repo === OLD) throw error;
+				return w.deps.github(id, repo);
+			},
+		};
+		const store = w.table.queue(key("main"), 42);
+		await store.save({ ...(await store.load()), nextBatchId: 7 });
+		return { ...w, deps, stored: () => w.table.bases(FAKE_OWNER, OLD) };
+	};
+	const renamed = async () => `${FAKE_OWNER}/${FAKE_REPO}`;
+
+	it("is forgotten under its old name once renamed, each queue from its own group", async () => {
+		const w = await world(refusal(422), renamed);
+
+		expect(await handleMessage(w.deps, w.poke({ repo: OLD, base: null }))).toMatchObject({
+			kind: "renamed",
+			bases: ["main"],
+		});
+		expect(await w.stored()).toEqual(["main"]);
+
+		expect(await handleMessage(w.deps, w.sent[0] as QueueMessage)).toMatchObject({
+			kind: "renamed",
+		});
+		expect(await w.stored()).toEqual([]);
+	});
+
+	it("starts cleanly under its new name", async () => {
+		const w = await world(refusal(422), renamed);
+		await handleMessage(w.deps, w.poke({ repo: OLD }));
+		w.fake.openPull({ "a.txt": "a" });
+		w.fake.openPull({ "b.txt": "b" });
+		w.fake.finishCi();
+
+		expect(await handleMessage(w.deps, w.poke())).toMatchObject({
+			kind: "reconciled",
+			batchId: 1,
+		});
+		expect(w.fake.branchNames()).toEqual(["main", "mq/main/1"]);
+	});
+
+	it("keeps a frozen queue even when renamed", async () => {
+		const w = await world(refusal(422), renamed);
+		const store = w.table.queue(key("main"), 42);
+		await store.save({ ...(await store.load()), frozen: "trees differ" });
+		await handleMessage(w.deps, w.poke({ repo: OLD }));
+		expect(await w.stored()).toEqual(["main"]);
+	});
+
+	it.each([
+		["the installation has no such repository", 422],
+		["the installation is gone", 404],
+	])("is skipped, not retried, and kept when %s", async (_, status) => {
+		const w = await world(refusal(status), async () => null);
+		expect(await failedIds(w.deps, [rec("m", w.poke({ repo: OLD, base: null }))])).toEqual([]);
+		expect(w.logs[0]).toMatchObject({ level: "warn", outcome: "unreachable", error: "refused" });
+		expect(await w.stored()).toEqual(["main"]);
+	});
+
+	it.each([
+		["a server error", refusal(502), renamed],
+		["a rate limit", refusal(429), renamed],
+		["a forbidden or secondary rate limit", refusal(403), renamed],
+		["a network failure", new TypeError("fetch failed"), renamed],
+		["a refusal although the name is current", refusal(422), async () => `Example-Org/${OLD}`],
+		[
+			"a failed rename lookup",
+			refusal(422),
+			async () => {
+				throw refusal(502);
+			},
+		],
+	])("is retried, keeping state, after %s", async (_, error, currentName) => {
+		const w = await world(error, currentName);
+		expect(await failedIds(w.deps, [rec("m", w.poke({ repo: OLD }))])).toEqual(["m"]);
+		expect(await w.stored()).toEqual(["main"]);
+	});
+});
+
+describe("a queue whose base branch was deleted", () => {
+	const key = { owner: FAKE_OWNER, repo: FAKE_REPO, base: "gone" };
+	const world = async (frozen: string | null = null) => {
+		const w = reconcileWorld();
+		const store = w.table.queue(key, 42);
+		await store.save({ ...(await store.load()), nextBatchId: 7, frozen });
+		return { ...w, stored: () => w.table.bases(FAKE_OWNER, FAKE_REPO) };
+	};
+
+	it("is forgotten", async () => {
+		const w = await world();
+		expect(await handleMessage(w.deps, w.poke({ base: "gone" }))).toEqual({ kind: "base-deleted" });
+		expect(await w.stored()).toEqual([]);
+	});
+
+	it("is kept while frozen, without being retried", async () => {
+		const w = await world("trees differ");
+		expect(await failedIds(w.deps, [rec("m", w.poke({ base: "gone" }))])).toEqual([]);
+		expect(await w.stored()).toEqual(["gone"]);
+	});
+
+	it.each(["/git/ref/heads/gone", "/pulls"])(
+		"is retried and kept when GitHub errors on %s",
+		async (path) => {
+			const w = await world();
+			github.server.use(
+				http.get(`${API}/repos/${FAKE_OWNER}/${FAKE_REPO}${path}`, () =>
+					HttpResponse.json({ message: "Server Error" }, { status: 500 }),
+				),
+			);
+			expect(await failedIds(w.deps, [rec("m", w.poke({ base: "gone" }))])).toEqual(["m"]);
+			expect(await w.stored()).toEqual(["gone"]);
+		},
+	);
+});
+
+describe("currentRepositoryName", () => {
+	const { privateKey } = generateKeyPairSync("rsa", {
+		modulusLength: 2048,
+		publicKeyEncoding: { type: "spki", format: "pem" },
+		privateKeyEncoding: { type: "pkcs8", format: "pem" },
+	});
+	const ask = () =>
+		currentRepositoryName({ appId: "1", privateKey }, 42, FAKE_OWNER, "old-widgets");
+	const token = (seen: unknown[]) =>
+		http.post(`${API}/app/installations/42/access_tokens`, async ({ request }) => {
+			seen.push(await request.json());
+			return HttpResponse.json({ token: "t", expires_at: "2030-01-01T00:00:00Z" }, { status: 201 });
+		});
+	const old = `${API}/repos/${FAKE_OWNER}/old-widgets`;
+
+	it("follows a rename's redirect with a token that reads metadata only", async () => {
+		const seen: unknown[] = [];
+		github.server.use(
+			token(seen),
+			http.get(old, () => HttpResponse.redirect(`${API}/repositories/9`, 301)),
+			http.get(`${API}/repositories/9`, () =>
+				HttpResponse.json({ full_name: `${FAKE_OWNER}/${FAKE_REPO}` }),
+			),
+		);
+		expect(await ask()).toBe(`${FAKE_OWNER}/${FAKE_REPO}`);
+		expect(seen).toEqual([{ permissions: { metadata: "read" } }]);
+	});
+
+	it("is null for a repository it cannot see, and throws otherwise", async () => {
+		const answer = (status: number) =>
+			http.get(old, () => HttpResponse.json({ message: "no" }, { status }));
+		github.server.use(token([]), answer(404));
+		expect(await ask()).toBeNull();
+		github.server.use(answer(500));
+		await expect(ask()).rejects.toMatchObject({ status: 500 });
 	});
 });
 
