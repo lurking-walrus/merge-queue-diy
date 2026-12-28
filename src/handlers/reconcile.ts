@@ -175,6 +175,14 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 				store,
 				config.config,
 				deps.now(),
+				(refused) =>
+					deps.log({
+						level: "warn",
+						msg: "GitHub refused a send for good; not retrying",
+						repo: `${m.owner}/${m.repo}`,
+						base,
+						...refused,
+					}),
 			);
 			if (wakeAfterSeconds !== null) {
 				await deps.waker.wakeAt(

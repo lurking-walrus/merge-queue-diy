@@ -24,10 +24,26 @@ import type {
 	Rollup,
 } from "../core/types";
 import { NO_REVIEW_REQUIREMENTS } from "../core/types";
-import type { GitHubPort, QueueRead } from "../ports";
-import { httpMessage, httpStatus, type Kit } from "./octokit";
+import { type GitHubPort, type QueueRead, SendRefused } from "../ports";
+import { httpMessage, httpStatus, isRateLimit, type Kit } from "./octokit";
 
 type ActionOf<T extends Action["type"]> = Extract<Action, { type: T }>;
+
+/** Statuses that refuse a send for good (docs/DESIGN.md §4). A rate limit never does. */
+const REFUSES_REPORT = [404, 422];
+const REFUSES_COMMENT = [403, 404, 410, 422];
+
+async function refusable(final: number[], send: () => Promise<void>): Promise<void> {
+	try {
+		await send();
+	} catch (e) {
+		const status = httpStatus(e);
+		if (status !== undefined && final.includes(status) && !isRateLimit(e)) {
+			throw new SendRefused(status);
+		}
+		throw e;
+	}
+}
 
 /** The queue's base branch is not there, e.g. deleted since the queue was stored. */
 export class BaseBranchMissing extends Error {
@@ -607,6 +623,14 @@ export class RestGitHub implements GitHubPort {
 	}
 
 	async report(a: ActionOf<"report">): Promise<void> {
+		await refusable(REFUSES_REPORT, () => this.sendReport(a));
+	}
+
+	async comment(a: ActionOf<"comment">): Promise<void> {
+		await refusable(REFUSES_COMMENT, () => this.sendComment(a));
+	}
+
+	private async sendReport(a: ActionOf<"report">): Promise<void> {
 		const batch = a.stalledBatch;
 		const details = batch
 			? `\n\nPending checks: ${batch.checks.join(", ") || "awaiting results"}. [View batch checks](https://github.com/${this.at.owner}/${this.at.repo}/commit/${batch.sha}/checks).`
@@ -614,7 +638,7 @@ export class RestGitHub implements GitHubPort {
 		await this.upsertCheck(a.headSha, a.state, a.summary, reportCheck(a.state, a.shadow), details);
 	}
 
-	async comment(a: ActionOf<"comment">): Promise<void> {
+	private async sendComment(a: ActionOf<"comment">): Promise<void> {
 		const body = renderEjection(a.payload);
 		const comments = await this.kit.paginate(this.kit.rest.issues.listComments, {
 			...this.at,

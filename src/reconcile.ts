@@ -11,7 +11,7 @@
 import type { RepoConfig } from "./core/config";
 import { applyBuildResult, applyLandResult, decide } from "./core/decide";
 import { type Action, isIdle, type QueueState } from "./core/types";
-import type { GitHubPort, QueueStore } from "./ports";
+import { type GitHubPort, type QueueStore, SendRefused } from "./ports";
 
 /** Builds and lands feed back into the state, so one poke can take several passes. */
 const MAX_PASSES = 20;
@@ -37,6 +37,12 @@ export async function reconcile(
 	store: QueueStore,
 	config: RepoConfig,
 	now: number,
+	/** Told of each report or comment GitHub refused for good; it is not sent again. */
+	onRefused: (refused: {
+		effect: "report" | "comment";
+		number: number;
+		status: number;
+	}) => void = () => {},
 ): Promise<ReconcileResult> {
 	let state = await store.load();
 	let strictChecks = false;
@@ -80,8 +86,12 @@ export async function reconcile(
 				else await port.comment(a);
 			} catch (error) {
 				// The others still go out, and so do builds and lands.
-				unsent.set(key, error);
-				return;
+				if (!(error instanceof SendRefused)) {
+					unsent.set(key, error);
+					return;
+				}
+				// Refused for good: trying again cannot work, so count it as done.
+				onRefused({ effect: a.type, number: a.number, status: error.status });
 			}
 			unsent.delete(key);
 			sent = true;

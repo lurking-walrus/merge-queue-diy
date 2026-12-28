@@ -229,8 +229,9 @@ function reconcileWorld(
 	configText:
 		| string
 		| null = "mode: enforce\nrequired_checks: [ci]\nsettle_seconds: 0\nmax_wait_seconds: 0\n",
+	fakeOptions: ConstructorParameters<typeof FakeGitHub>[0] = {},
 ) {
-	const fake = new FakeGitHub();
+	const fake = new FakeGitHub(fakeOptions);
 	github.use(fake);
 	if (configText !== null) fake.files.set(CONFIG_PATH, configText);
 	db = memoryDynamo();
@@ -324,6 +325,94 @@ describe("reconcile handler", () => {
 		expect(await handleMessage(w.deps, w.poke())).toMatchObject({ actions: { report: 1 } });
 		expect(report).toHaveBeenCalledTimes(2);
 		report.mockRestore();
+	});
+
+	/** A world whose next reconcile has an ejection comment to post on `pr`. */
+	async function aboutToEject() {
+		const w = reconcileWorld(
+			"mode: enforce\nrequired_checks: [ci]\npr_checks: []\nsettle_seconds: 0\nmax_wait_seconds: 0\n",
+			{ ci: () => ({ ci: "failure" }) },
+		);
+		const pr = w.fake.openPull({ "a.txt": "a" });
+		await handleMessage(w.deps, w.poke());
+		w.fake.finishCi();
+		return { ...w, pr };
+	}
+
+	const refusal = (status: number, message: string, headers: Record<string, string> = {}) =>
+		HttpResponse.json({ message }, { status, headers });
+	const COMMENTS = `${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/issues/:number/comments`;
+	const CHECK_RUNS = `${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/check-runs`;
+
+	it.each([
+		[403, "Unable to create comment because issue is locked."],
+		[404, "Not Found"],
+		[410, "Gone"],
+		[422, "Validation Failed"],
+	])("gives up on a comment refused with %i, logging it once", async (status, message) => {
+		const w = await aboutToEject();
+		const post = vi.fn(() => refusal(status, message));
+		github.server.use(http.post(COMMENTS, post));
+
+		await expect(handleMessage(w.deps, w.poke())).resolves.toMatchObject({ kind: "reconciled" });
+		await handleMessage(w.deps, w.poke());
+
+		expect(post).toHaveBeenCalledTimes(1);
+		expect(w.logs).toEqual([
+			expect.objectContaining({ level: "warn", effect: "comment", number: w.pr, status }),
+		]);
+	});
+
+	it.each([404, 422])("gives up on a report refused with %i", async (status) => {
+		const w = reconcileWorld("mode: enforce\nrequired_checks: [ci]\nsettle_seconds: 120\n");
+		const pr = w.fake.openPull({ "a.txt": "a" });
+		w.fake.finishCi();
+		const post = vi.fn(() => refusal(status, "no"));
+		github.server.use(http.post(CHECK_RUNS, post));
+
+		await expect(handleMessage(w.deps, w.poke())).resolves.toMatchObject({ kind: "reconciled" });
+		await handleMessage(w.deps, w.poke());
+
+		expect(post).toHaveBeenCalledTimes(1);
+		expect(w.logs).toEqual([
+			expect.objectContaining({ level: "warn", effect: "report", number: pr, status }),
+		]);
+	});
+
+	it.each([
+		["a primary rate limit", 403, "Forbidden", { "x-ratelimit-remaining": "0" }],
+		["a secondary rate limit", 403, "You have exceeded a secondary rate limit.", {}],
+		["a 403 with retry-after", 403, "Forbidden", { "retry-after": "60" }],
+		["a 429", 429, "Too Many Requests", {}],
+		["a server error", 502, "Bad Gateway", {}],
+	] as [string, number, string, Record<string, string>][])(
+		"retries a comment refused by %s",
+		async (_, status, message, headers) => {
+			const w = await aboutToEject();
+			github.server.use(
+				http.post(COMMENTS, () => refusal(status, message, headers), { once: true }),
+			);
+
+			await expect(handleMessage(w.deps, w.poke())).rejects.toMatchObject({ status });
+			await expect(handleMessage(w.deps, w.poke())).resolves.toMatchObject({
+				actions: { comment: 1 },
+			});
+			expect(w.fake.comments).toHaveLength(1);
+		},
+	);
+
+	it("retries a report that hit a rate limit", async () => {
+		const w = reconcileWorld("mode: enforce\nrequired_checks: [ci]\nsettle_seconds: 120\n");
+		w.fake.openPull({ "a.txt": "a" });
+		w.fake.finishCi();
+		github.server.use(
+			http.post(CHECK_RUNS, () => refusal(403, "API rate limit exceeded"), { once: true }),
+		);
+
+		await expect(handleMessage(w.deps, w.poke())).rejects.toMatchObject({ status: 403 });
+		await expect(handleMessage(w.deps, w.poke())).resolves.toMatchObject({
+			actions: { report: 1 },
+		});
 	});
 
 	it("does nothing for a repository without a config file", async () => {
