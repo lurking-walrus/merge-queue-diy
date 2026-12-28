@@ -4,13 +4,21 @@
  * State is saved before effects run, so a crash between "decided to build" and
  * "build finished" leaves a record the next reconcile picks up and repeats.
  *
- * Reports and ejection comments are also recorded as unsent until GitHub takes
- * them, so the next reconcile sends the ones that did not go.
+ * Reports, ejection comments, branch deletions, run cancellations and the freeze
+ * issue are also recorded until GitHub takes them, so the next reconcile does
+ * the ones that did not go through.
  */
 
 import type { RepoConfig } from "./core/config";
 import { applyBuildResult, applyLandResult, decide } from "./core/decide";
-import { type Action, isIdle, type QueueState } from "./core/types";
+import {
+	type Action,
+	type Cleanup,
+	cleanupKey,
+	isCleanup,
+	isIdle,
+	type QueueState,
+} from "./core/types";
 import { type GitHubPort, type QueueStore, SendRefused } from "./ports";
 
 /** Builds and lands feed back into the state, so one poke can take several passes. */
@@ -26,10 +34,27 @@ export interface ReconcileResult {
 	/** The base branch requires branches to be up to date (`strict`), as last read. */
 	strictChecks: boolean;
 	/**
-	 * The first error from a report or comment that could not be sent. It does not
-	 * stop the queue; the caller should fail the message so it is tried again soon.
+	 * The first error from a report, comment or clean-up that did not go through.
+	 * It does not stop the queue; the caller should fail the message so it is
+	 * tried again soon.
 	 */
 	sendError?: unknown;
+}
+
+/** Runs one effect that hands nothing back to the queue. */
+function perform(port: GitHubPort, a: Exclude<Action, { type: "build" | "land" }>): Promise<void> {
+	switch (a.type) {
+		case "deleteBranch":
+			return port.deleteBranch(a.branch);
+		case "cancelRuns":
+			return port.cancelRuns(a.sha);
+		case "report":
+			return port.report(a);
+		case "comment":
+			return port.comment(a);
+		case "openIssue":
+			return port.openIssue(a);
+	}
 }
 
 export async function reconcile(
@@ -37,10 +62,11 @@ export async function reconcile(
 	store: QueueStore,
 	config: RepoConfig,
 	now: number,
-	/** Told of each report or comment GitHub refused for good; it is not sent again. */
+	/** Told of each effect GitHub refused for good; it is not tried again. */
 	onRefused: (refused: {
-		effect: "report" | "comment";
-		number: number;
+		effect: "report" | "comment" | Cleanup["type"];
+		/** The PR, for a report or comment. */
+		number?: number;
 		status: number;
 	}) => void = () => {},
 ): Promise<ReconcileResult> {
@@ -50,7 +76,7 @@ export async function reconcile(
 	const count = (a: Action) => {
 		actions[a.type] = (actions[a.type] ?? 0) + 1;
 	};
-	// Keyed by effect and PR, so a later pass that gets it through clears it.
+	// Keyed by effect and target, so a later pass that gets it through clears it.
 	const unsent = new Map<string, unknown>();
 	const done = (wakeAfterSeconds: number | null): ReconcileResult => ({
 		wakeAfterSeconds,
@@ -66,11 +92,16 @@ export async function reconcile(
 		else await store.save(state);
 	};
 
-	// Saves `state` with every report in `list` marked unsent, runs `list`, then
-	// saves again with what was sent. A crash in between sends one twice at worst.
+	// Saves `state` with every report in `list` marked unsent and every clean-up
+	// recorded, runs `list`, then saves again with what went through. A crash in
+	// between repeats one at worst.
 	const runSimple = async (list: Action[]) => {
 		const fingerprints: QueueState["reported"] = {};
 		for (const a of list) {
+			if (isCleanup(a)) {
+				state.cleanup = [...without(a), a];
+				continue;
+			}
 			if (a.type !== "report") continue;
 			const key = String(a.number);
 			fingerprints[key] = state.reported[key] ?? "";
@@ -79,11 +110,10 @@ export async function reconcile(
 		await save();
 
 		let sent = false;
-		const send = async (a: Extract<Action, { type: "report" | "comment" }>) => {
-			const key = `${a.type}:${a.number}`;
+		const send = async (a: Exclude<Action, { type: "build" | "land" }>) => {
+			const key = isCleanup(a) ? cleanupKey(a) : `${a.type}:${a.number}`;
 			try {
-				if (a.type === "report") await port.report(a);
-				else await port.comment(a);
+				await perform(port, a);
 			} catch (error) {
 				// The others still go out, and so do builds and lands.
 				if (!(error instanceof SendRefused)) {
@@ -91,23 +121,33 @@ export async function reconcile(
 					return;
 				}
 				// Refused for good: trying again cannot work, so count it as done.
-				onRefused({ effect: a.type, number: a.number, status: error.status });
+				onRefused({
+					effect: a.type,
+					...(isCleanup(a) ? {} : { number: a.number }),
+					status: error.status,
+				});
 			}
 			unsent.delete(key);
 			sent = true;
-			if (a.type === "report") {
+			if (isCleanup(a)) {
+				const left = without(a);
+				if (left.length > 0) state.cleanup = left;
+				else delete state.cleanup;
+			} else if (a.type === "report") {
 				state.reported[String(a.number)] = fingerprints[String(a.number)] ?? "";
 			} else delete state.ejected[String(a.number)]?.unsentComment;
 		};
 		for (const a of list) {
+			if (a.type === "build" || a.type === "land") continue;
 			count(a);
-			if (a.type === "deleteBranch") await port.deleteBranch(a.branch);
-			else if (a.type === "cancelRuns") await port.cancelRuns(a.sha);
-			else if (a.type === "report" || a.type === "comment") await send(a);
-			else if (a.type === "openIssue") await port.openIssue(a);
+			await send(a);
 		}
 		if (sent) await save();
 	};
+
+	/** The recorded clean-ups other than `c`. */
+	const without = (c: Cleanup) =>
+		(state.cleanup ?? []).filter((other) => cleanupKey(other) !== cleanupKey(c));
 
 	for (let pass = 0; pass < MAX_PASSES; pass++) {
 		const read = await port.readQueue(config);

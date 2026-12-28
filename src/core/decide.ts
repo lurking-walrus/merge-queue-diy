@@ -26,7 +26,7 @@ import type {
 	Snapshot,
 	Step,
 } from "./types";
-import { NO_REVIEW_REQUIREMENTS } from "./types";
+import { cleanupKey, isCleanup, NO_REVIEW_REQUIREMENTS } from "./types";
 
 export function batchBranch(cfg: RepoConfig, baseBranch: string, id: number): string {
 	return `${cfg.branchPrefix}/${baseBranch}/${id}`;
@@ -344,6 +344,19 @@ export function decide(snap: Snapshot): Step {
 			}
 			actions.push({ type: "comment", number, payload: { reason, ...unsentComment } });
 		}
+	}
+
+	// A clean-up that did not go through is run again, in either mode: leaving
+	// enforce mode is itself what abandons a batch.
+	const decided = new Set(actions.filter(isCleanup).map(cleanupKey));
+	for (const c of st.cleanup ?? []) {
+		// An unfrozen queue no longer needs an issue saying it has stopped.
+		if (c.type === "openIssue" && st.frozen === null) continue;
+		if (!decided.has(cleanupKey(c))) actions.push(c);
+	}
+	if (st.frozen === null && st.cleanup) {
+		st.cleanup = st.cleanup.filter((c) => c.type !== "openIssue");
+		if (st.cleanup.length === 0) delete st.cleanup;
 	}
 
 	return { state: st, actions, wakeAfterSeconds: wake };

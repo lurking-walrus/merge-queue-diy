@@ -10,6 +10,7 @@ import type { LambdaFunctionURLEvent, SQSEvent } from "aws-lambda";
 import { mockClient } from "aws-sdk-client-mock";
 import { HttpResponse, http } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { QueueState } from "../core/types";
 import { RestGitHub } from "../github/adapter";
 import { CONFIG_PATH } from "../github/config";
 import { FAKE_APP_ID, FAKE_OWNER, FAKE_REPO, FakeGitHub } from "../github/fake";
@@ -415,6 +416,62 @@ describe("reconcile handler", () => {
 		});
 	});
 
+	const ISSUES = `${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/issues`;
+	const RUNS = `${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/actions/runs`;
+	const REFS = `${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/git/refs/heads/*`;
+
+	/** A world whose stored queue owes one clean-up. */
+	async function owing(cleanup: NonNullable<QueueState["cleanup"]>[number]) {
+		const w = reconcileWorld();
+		w.fake.openPull({ "a.txt": "a" });
+		const store = w.table.queue({ owner: FAKE_OWNER, repo: FAKE_REPO, base: "main" }, 42);
+		const frozen = cleanup.type === "openIssue" ? "trees differ" : null;
+		await store.save({ ...(await store.load()), nextBatchId: 7, frozen, cleanup: [cleanup] });
+		return { ...w, stored: () => store.load() };
+	}
+
+	const owed = {
+		deleteBranch: { type: "deleteBranch", branch: "mq/main/6" },
+		cancelRuns: { type: "cancelRuns", sha: "abc" },
+		openIssue: { type: "openIssue", title: "frozen", body: "stopped" },
+	} as const;
+	const route = {
+		deleteBranch: (r: () => Response) => http.delete(REFS, r),
+		cancelRuns: (r: () => Response) => http.get(RUNS, r),
+		openIssue: (r: () => Response) => http.post(ISSUES, r),
+	};
+
+	it.each([
+		["deleteBranch", 403],
+		["cancelRuns", 403],
+		["cancelRuns", 404],
+		["openIssue", 403],
+		["openIssue", 410],
+		["openIssue", 422],
+	] as const)("gives up on a %s refused with %i, logging it once", async (effect, status) => {
+		const w = await owing(owed[effect]);
+		const call = vi.fn(() => refusal(status, "no"));
+		github.server.use(route[effect](call));
+
+		await expect(handleMessage(w.deps, w.poke())).resolves.toMatchObject({ kind: "reconciled" });
+		await handleMessage(w.deps, w.poke());
+
+		expect(call).toHaveBeenCalledTimes(1);
+		expect((await w.stored()).cleanup).toBeUndefined();
+		expect(w.logs).toEqual([expect.objectContaining({ level: "warn", effect, status })]);
+	});
+
+	it.each(["deleteBranch", "cancelRuns", "openIssue"] as const)(
+		"keeps a %s that hit a server error",
+		async (effect) => {
+			const w = await owing(owed[effect]);
+			github.server.use(route[effect](() => refusal(502, "Bad Gateway")));
+
+			await expect(handleMessage(w.deps, w.poke())).rejects.toMatchObject({ status: 502 });
+			expect((await w.stored()).cleanup).toEqual([owed[effect]]);
+		},
+	);
+
 	it("does nothing for a repository without a config file", async () => {
 		const w = reconcileWorld(null);
 		w.fake.openPull({ "a.txt": "a" });
@@ -811,6 +868,19 @@ describe("a queue whose base branch was deleted", () => {
 	it("is forgotten", async () => {
 		const w = await world();
 		expect(await handleMessage(w.deps, w.poke({ base: "gone" }))).toEqual({ kind: "base-deleted" });
+		expect(await w.stored()).toEqual([]);
+	});
+
+	it("does what it still owes first, and is forgotten even if refused", async () => {
+		const w = await world();
+		const store = w.table.queue(key, 42);
+		const state = await store.load();
+		await store.save({ ...state, cleanup: [{ type: "cancelRuns", sha: "abc" }] });
+		const list = vi.fn(() => HttpResponse.json({ message: "no" }, { status: 403 }));
+		github.server.use(http.get(`${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/actions/runs`, list));
+
+		expect(await handleMessage(w.deps, w.poke({ base: "gone" }))).toEqual({ kind: "base-deleted" });
+		expect(list).toHaveBeenCalledTimes(1);
 		expect(await w.stored()).toEqual([]);
 	});
 

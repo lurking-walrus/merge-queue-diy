@@ -114,6 +114,11 @@ export interface QueueState {
 	reported: Record<string, string>;
 	/** Set when landed and tested trees differ. Nothing moves until a human clears it. */
 	frozen: string | null;
+	/**
+	 * Branch deletions, run cancellations and the freeze issue still to be done.
+	 * The shell removes each one once GitHub takes it. Absent when there are none.
+	 */
+	cleanup?: Cleanup[];
 }
 
 export function emptyState(): QueueState {
@@ -147,6 +152,7 @@ export function isIdle(s: QueueState): boolean {
 		s.held.length === 0 &&
 		Object.keys(s.reported).length === 0 &&
 		s.frozen === null &&
+		!s.cleanup?.length &&
 		s.nextBatchId === 1
 	);
 }
@@ -211,6 +217,19 @@ export type Action =
 	  }
 	| { type: "comment"; number: number; payload: EjectionPayload }
 	| { type: "openIssue"; title: string; body: string };
+
+/** An effect nothing in the queue would decide again, so state keeps it until it is done. */
+export type Cleanup = Extract<Action, { type: "deleteBranch" | "cancelRuns" | "openIssue" }>;
+
+export function isCleanup(a: Action): a is Cleanup {
+	return a.type === "deleteBranch" || a.type === "cancelRuns" || a.type === "openIssue";
+}
+
+/** What makes two clean-ups the same one. */
+export function cleanupKey(c: Cleanup): string {
+	const target = c.type === "deleteBranch" ? c.branch : c.type === "cancelRuns" ? c.sha : c.title;
+	return `${c.type}:${target}`;
+}
 
 /** Machine-readable body of an ejection comment (docs/DESIGN.md §8). */
 export interface EjectionPayload {

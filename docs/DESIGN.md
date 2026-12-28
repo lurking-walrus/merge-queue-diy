@@ -112,19 +112,24 @@ with no open PR is forgotten, as is one stored under a renamed repository's old
 name. A repository the installation cannot see is skipped and its state kept.
 A frozen queue is never forgotten.
 
-A report or ejection comment is recorded as unsent until GitHub takes it. One
-that fails does not stop the others, the build or the land; the message is then
-failed, so it is redelivered and the next reconcile sends what is left. Branch
-deletion, run cancellation and the freeze issue are not recorded this way.
+A report, ejection comment, branch deletion, run cancellation or freeze issue is
+recorded in queue state until GitHub takes it. One that fails does not stop the
+others, the build or the land; the message is then failed, so it is redelivered
+and the next reconcile does what is left. A branch already gone and a run already
+ended count as done. A freeze issue still unopened when the queue is unfrozen is
+dropped.
 
-A send GitHub refuses for good counts as done: it is logged once with the status
-and PR number, its unsent mark is cleared and the message is not failed, so it
-cannot end up in the dead-letter queue.
+What GitHub refuses for good also counts as done: it is logged once with the
+status (and the PR number, for a report or comment), its record is cleared and
+the message is not failed, so it cannot end up in the dead-letter queue.
 
-| Send | Refused for good, not retried | Retried |
+| Effect | Refused for good, not retried | Retried |
 | --- | --- | --- |
 | Comment | 403 (locked conversation, or any other 403 that is not a rate limit), 404, 410, 422 | 429, a rate-limit 403, 5xx, network errors, anything else |
 | Report | 404, 422 | 429, any 403, 5xx, network errors, anything else |
+| Branch deletion | 403 that is not a rate limit (404 and 422 are done) | 429, a rate-limit 403, 5xx, network errors, anything else |
+| Run cancellation | 403 that is not a rate limit, 404, 422 (409 is done) | the same |
+| Freeze issue | 403 that is not a rate limit, 404, 410, 422 | the same |
 
 A rate-limit 403 is one with `retry-after`, with `x-ratelimit-remaining: 0`, or
 whose message names a rate limit or abuse detection.

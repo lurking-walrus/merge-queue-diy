@@ -46,9 +46,9 @@ clients against `aws-sdk-client-mock`. The reconcile handler logs one JSON line 
   directly (ADR-0027).
 - **Every effect must be safe to repeat.** A reconcile can crash between
   saving state and finishing an effect; the next one re-emits it. Builds and
-  lands are re-emitted from the batch; reports and ejection comments because
-  state marks them unsent until GitHub takes them (`src/reconcile.ts`). Branch
-  deletion, run cancellation and the freeze issue are not re-emitted yet.
+  lands are re-emitted from the batch; reports, ejection comments, branch
+  deletions, run cancellations and the freeze issue because state records them
+  until GitHub takes them (`src/reconcile.ts`).
 - **The landed tree must equal the tested tree.** If it does not, the queue
   freezes. Never weaken that check to make something pass.
 - **New behaviour gets a scenario** in `src/sim/scenarios.test.ts` driving the

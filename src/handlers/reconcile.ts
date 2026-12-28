@@ -8,7 +8,8 @@
  *
  * Failure handling is the core's: state is saved before effects run and
  * every effect is safe to repeat, so a message that throws is simply left for
- * SQS to redeliver. That includes a report or comment that could not be sent.
+ * SQS to redeliver. That includes a report, comment or clean-up that did not
+ * go through.
  * Nothing here retries GitHub calls.
  *
  * A message that could never succeed (its repository was renamed or left the
@@ -22,7 +23,7 @@ import { type Command, isIdle, type QueueState } from "../core/types";
 import { BaseBranchMissing, RestGitHub } from "../github/adapter";
 import { type ConfigResult, loadRepoConfig } from "../github/config";
 import { httpStatus, type Kit } from "../github/octokit";
-import type { QueueStore } from "../ports";
+import { type QueueStore, SendRefused } from "../ports";
 import { reconcile } from "../reconcile";
 import { type QueueKey, type StoredQueue, VersionConflict } from "../store/dynamo";
 import { errorDetail, reconcileLogLine } from "./log";
@@ -178,7 +179,7 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 				(refused) =>
 					deps.log({
 						level: "warn",
-						msg: "GitHub refused a send for good; not retrying",
+						msg: "GitHub refused an effect for good; not retrying",
 						repo: `${m.owner}/${m.repo}`,
 						base,
 						...refused,
@@ -251,9 +252,24 @@ async function baseDeleted(
 	const at = { owner: m.owner, repo: m.repo };
 	const { data: open } = await kit.rest.pulls.list({ ...at, state: "open", base, per_page: 1 });
 	if (open.length > 0) throw cause;
-	await forgetQueue(deps, m, base, async ({ batch }) => {
-		if (batch?.sha) await port.cancelRuns(batch.sha);
-		if (batch?.branch) await port.deleteBranch(batch.branch);
+	await forgetQueue(deps, m, base, async ({ batch, cleanup = [] }) => {
+		// Nothing will look at this queue again, so what it still owes is done now.
+		const owed = cleanup.flatMap((c) => {
+			if (c.type === "cancelRuns") return [() => port.cancelRuns(c.sha)];
+			if (c.type === "deleteBranch") return [() => port.deleteBranch(c.branch)];
+			return [];
+		});
+		const sha = batch?.sha;
+		const branch = batch?.branch;
+		if (sha) owed.push(() => port.cancelRuns(sha));
+		if (branch) owed.push(() => port.deleteBranch(branch));
+		for (const effect of owed) {
+			try {
+				await effect();
+			} catch (e) {
+				if (!(e instanceof SendRefused)) throw e;
+			}
+		}
 	});
 	return { kind: "base-deleted" };
 }
