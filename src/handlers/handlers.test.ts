@@ -488,6 +488,35 @@ describe("reconcile handler", () => {
 			["release", `sweep:${w.fake.now}>release`],
 		]);
 	});
+
+	it("batches a PR that went green with every later webhook lost, within one sweep", async () => {
+		const w = reconcileWorld();
+		const at = { owner: FAKE_OWNER, repo: FAKE_REPO, base: "main" };
+		const pr = w.fake.openPull({ "a.txt": "a" });
+
+		// The one look it gets: its check is still running.
+		await handleMessage(w.deps, w.poke());
+		expect(w.fake.lastReport(pr)?.state).toBe("waiting");
+		expect(w.fake.pullState(pr)).toBe("open");
+		expect(w.wakes).toEqual([]); // no wake-up will bring the queue back to it
+
+		w.fake.finishCi(); // green, and nothing is delivered
+		w.fake.now += 10 * 60;
+
+		// Only what the sweep sends, and what that sends in turn, is processed.
+		await sweep(w.deps);
+		const outcomes = [];
+		for (let m = w.sent.shift(); m; m = w.sent.shift()) {
+			outcomes.push(await handleMessage(w.deps, m));
+		}
+
+		expect(outcomes).toMatchObject([
+			{ kind: "fanned-out", bases: [at.base] },
+			{ kind: "reconciled", actions: { land: 1 } },
+		]);
+		expect(w.fake.pullState(pr)).toBe("merged");
+		expect((await w.table.queue(at, 42).load()).nextBatchId).toBe(2);
+	});
 });
 
 // --- Failures: who else they hold back, and which never come back -----------
