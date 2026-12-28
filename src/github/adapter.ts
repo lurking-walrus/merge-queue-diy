@@ -32,6 +32,9 @@ type ActionOf<T extends Action["type"]> = Extract<Action, { type: T }>;
 /** Statuses that refuse a send for good (docs/DESIGN.md §4). A rate limit never does. */
 const REFUSES_REPORT = [404, 422];
 const REFUSES_COMMENT = [403, 404, 410, 422];
+const REFUSES_DELETE = [403];
+const REFUSES_CANCEL = [403, 404, 422];
+const REFUSES_ISSUE = [403, 404, 410, 422];
 
 async function refusable(final: number[], send: () => Promise<void>): Promise<void> {
 	try {
@@ -374,7 +377,7 @@ export class RestGitHub implements GitHubPort {
 			};
 		}
 
-		await this.deleteBranch(a.scratchBranch);
+		await this.removeBranch(a.scratchBranch);
 		await this.kit.rest.git.createRef({
 			...this.at,
 			ref: `refs/heads/${a.scratchBranch}`,
@@ -429,7 +432,7 @@ export class RestGitHub implements GitHubPort {
 		}
 
 		if (merged.length === 0) {
-			await this.deleteBranch(a.scratchBranch);
+			await this.removeBranch(a.scratchBranch);
 			return { batchId: a.batchId, sha: null, conflicts };
 		}
 
@@ -441,7 +444,7 @@ export class RestGitHub implements GitHubPort {
 			if (!raced) throw e;
 			tip = raced;
 		}
-		await this.deleteBranch(a.scratchBranch);
+		await this.removeBranch(a.scratchBranch);
 		return { batchId: a.batchId, sha: tip, conflicts };
 	}
 
@@ -594,6 +597,18 @@ export class RestGitHub implements GitHubPort {
 	// --- Simple effects -----------------------------------------------------
 
 	async deleteBranch(branch: string): Promise<void> {
+		await refusable(REFUSES_DELETE, () => this.removeBranch(branch));
+	}
+
+	async cancelRuns(sha: string): Promise<void> {
+		await refusable(REFUSES_CANCEL, () => this.sendCancel(sha));
+	}
+
+	async openIssue(a: ActionOf<"openIssue">): Promise<void> {
+		await refusable(REFUSES_ISSUE, () => this.sendIssue(a));
+	}
+
+	private async removeBranch(branch: string): Promise<void> {
 		try {
 			await this.kit.rest.git.deleteRef({ ...this.at, ref: `heads/${branch}` });
 		} catch (e) {
@@ -603,7 +618,7 @@ export class RestGitHub implements GitHubPort {
 		}
 	}
 
-	async cancelRuns(sha: string): Promise<void> {
+	private async sendCancel(sha: string): Promise<void> {
 		for (const status of ["in_progress", "queued"] as const) {
 			const runs = await this.kit.paginate(this.kit.rest.actions.listWorkflowRunsForRepo, {
 				...this.at,
@@ -653,7 +668,7 @@ export class RestGitHub implements GitHubPort {
 		}
 	}
 
-	async openIssue(a: ActionOf<"openIssue">): Promise<void> {
+	private async sendIssue(a: ActionOf<"openIssue">): Promise<void> {
 		const open = await this.kit.paginate(this.kit.rest.issues.listForRepo, {
 			...this.at,
 			state: "open",

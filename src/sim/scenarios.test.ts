@@ -44,6 +44,7 @@ interface World {
 	readonly reports: Extract<Action, { type: "report" }>[];
 	readonly comments: Extract<Action, { type: "comment" }>[];
 	readonly cancelled: string[];
+	readonly issues: Extract<Action, { type: "openIssue" }>[];
 }
 
 const github = interceptGitHub();
@@ -128,6 +129,90 @@ describe.each(worlds)("merge queue, end to end against $name", ({ make }) => {
 		sim.finishCi();
 		await reconcile(port, store, cfg, sim.now);
 		expect(sim.pullState(pr)).toBe("merged");
+	});
+
+	/** The port's methods as own properties, so that one can be replaced. */
+	function bound(port: GitHubPort): GitHubPort {
+		return {
+			baseBranch: port.baseBranch,
+			readQueue: (c) => port.readQueue(c),
+			readChecks: (sha, names) => port.readChecks(sha, names),
+			build: (a) => port.build(a),
+			land: (a) => port.land(a),
+			deleteBranch: (b) => port.deleteBranch(b),
+			cancelRuns: (sha) => port.cancelRuns(sha),
+			report: (a) => port.report(a),
+			comment: (a) => port.comment(a),
+			openIssue: (a) => port.openIssue(a),
+		};
+	}
+
+	/** The same port, with the first call of `effect` failing. */
+	function failOnce(port: GitHubPort, effect: keyof GitHubPort): GitHubPort {
+		let failed = false;
+		return new Proxy(port, {
+			get(target, key) {
+				const value = Reflect.get(target, key);
+				if (typeof value !== "function") return value;
+				return async (...args: unknown[]) => {
+					if (key === effect && !failed) {
+						failed = true;
+						throw new Error("GitHub said no");
+					}
+					return value.apply(target, args);
+				};
+			},
+		});
+	}
+
+	it.each(["cancelRuns", "deleteBranch"] as const)(
+		"runs a failed %s on the next reconcile, once",
+		async (effect) => {
+			const { sim, port, store, cfg } = setup(config({ pr_checks: [] }));
+			sim.openPull({ "a.txt": "a" });
+			const flaky = failOnce(port, effect);
+			await reconcile(flaky, store, cfg, sim.now);
+
+			// Shadow mode abandons the batch: its runs are cancelled, its branch deleted.
+			const shadow = config({ pr_checks: [], mode: "shadow" });
+			const failed = await reconcile(flaky, store, shadow, sim.now);
+			expect(failed.sendError).toBeInstanceOf(Error);
+			expect((await store.load()).cleanup?.map((c) => c.type)).toEqual([effect]);
+
+			const again = await reconcile(flaky, store, shadow, sim.now);
+			expect(again.sendError).toBeUndefined();
+			expect(again.actions[effect]).toBe(1);
+			expect((await store.load()).cleanup).toBeUndefined();
+			expect((await reconcile(flaky, store, shadow, sim.now)).actions[effect]).toBeUndefined();
+		},
+	);
+
+	it("opens a failed freeze issue on a later reconcile", async () => {
+		const { sim, port, store, cfg } = setup(config());
+		sim.openPull({ "a.txt": "a" });
+		sim.openPull({ "b.txt": "b" });
+		sim.finishCi();
+		let down = true;
+		const flaky: GitHubPort = {
+			...bound(port),
+			// The landing reports that the landed tree is not the tested one.
+			land: async (a) => ({ ...(await port.land(a)), treeMatches: false }),
+			openIssue: async (a) => {
+				if (down) throw new Error("GitHub said no");
+				await port.openIssue(a);
+			},
+		};
+		await reconcile(flaky, store, cfg, sim.now);
+		sim.finishCi();
+
+		const failed = await reconcile(flaky, store, cfg, sim.now);
+		expect(failed.sendError).toBeInstanceOf(Error);
+		expect(sim.issues).toHaveLength(0);
+
+		down = false;
+		await reconcile(flaky, store, cfg, sim.now);
+		await reconcile(flaky, store, cfg, sim.now);
+		expect(sim.issues).toHaveLength(1);
 	});
 
 	/** The same port, with the first send matched by `fails` refused. */

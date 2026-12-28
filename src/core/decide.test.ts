@@ -3,6 +3,7 @@ import { parseRepoConfig } from "./config";
 import { applyBuildResult, applyCommand, applyLandResult, decide } from "./decide";
 import {
 	emptyState,
+	isIdle,
 	NO_REVIEW_REQUIREMENTS,
 	type PullState,
 	type QueueState,
@@ -246,5 +247,40 @@ describe("shadow reports", () => {
 
 		const step = decide(snap({ config: shadowCfg, pulls: [pull(1)], state: legacy }));
 		expect(step.actions.filter((a) => a.type === "report")).toMatchObject([{ shadow: true }]);
+	});
+});
+
+describe("recorded clean-ups", () => {
+	const issue = { type: "openIssue", title: "frozen", body: "stopped" } as const;
+	const run = { type: "cancelRuns", sha: "batch-7" } as const;
+
+	it("loads a state stored before they existed", () => {
+		const old: QueueState = JSON.parse(
+			'{"entries":[],"batch":null,"pending":[],"nextBatchId":8,"ejected":{},"requested":[],"held":[],"reported":{},"frozen":null}',
+		);
+		const step = decide(snap({ state: old }));
+		expect(step.actions).toEqual([]);
+		expect(step.state).toEqual(old);
+	});
+
+	it("keeps a queue that still owes one", () => {
+		expect(isIdle({ ...emptyState(), cleanup: [run] })).toBe(false);
+		expect(isIdle({ ...emptyState(), cleanup: [] })).toBe(true);
+	});
+
+	it("emits them again", () => {
+		const state = {
+			...emptyState(),
+			nextBatchId: 8,
+			frozen: "trees differ",
+			cleanup: [issue, run],
+		};
+		expect(decide(snap({ state })).actions).toEqual([issue, run]);
+	});
+
+	it("drops a freeze issue still unopened once the queue is unfrozen", () => {
+		const step = decide(snap({ state: { ...emptyState(), nextBatchId: 8, cleanup: [issue] } }));
+		expect(step.actions).toEqual([]);
+		expect(step.state.cleanup).toBeUndefined();
 	});
 });
