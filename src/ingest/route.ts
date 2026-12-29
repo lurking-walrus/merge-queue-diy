@@ -16,6 +16,12 @@ export interface Poke {
 	/** The base branch whose queue to reconcile; null means every queue in the repo. */
 	base: string | null;
 	command?: Command;
+	/**
+	 * Set on a poke sent only because checks finished: their names (a commit
+	 * status's context). A repository that waits for none of them need not be
+	 * looked at. Absent: look.
+	 */
+	checks?: string[];
 	/** A failed workflow run to look through for lost jobs; no queue is reconciled. */
 	run?: { id: number; attempt: number };
 }
@@ -60,26 +66,28 @@ const workflowRunEvent = z.object({
 	}),
 });
 
-const statusEvent = z.object({ state: z.string() });
+const statusEvent = z.object({ state: z.string(), context: z.string().optional() });
 
 /**
- * Whether a check event can change what the queue decides. Only a check that
- * finished can: one starting, queued or in progress leaves a PR exactly as
- * pending as before. A busy repository sends dozens of check events per push,
- * and each poke costs a reconcile's worth of API calls, so the rest are
- * dropped here. `check_suite` repeats what the completed check runs already
- * say. Anything missed is repaired by the sweep.
+ * The name of the check that finished, or null for an event that cannot change
+ * what the queue decides. Only a check that finished can: one starting, queued
+ * or in progress leaves a PR exactly as pending as before. A busy repository
+ * sends dozens of check events per push, and each poke costs a reconcile's worth
+ * of API calls, so the rest are dropped here. `check_suite` repeats what the
+ * completed check runs already say. Anything missed is repaired by the sweep.
+ *
+ * A status without a `context` gives no name, so it is always looked at.
  */
-function checkFinished(event: string, payload: unknown): boolean {
+function finishedCheck(event: string, payload: unknown): { name?: string } | null {
 	if (event === "check_run") {
 		const p = checkRunEvent.safeParse(payload);
-		return p.success && p.data.action === "completed" && p.data.check_run.name !== OWN_CHECK_NAME;
+		if (!p.success || p.data.action !== "completed") return null;
+		const { name } = p.data.check_run;
+		return name === OWN_CHECK_NAME ? null : { name };
 	}
-	if (event === "status") {
-		const p = statusEvent.safeParse(payload);
-		return p.success && p.data.state !== "pending";
-	}
-	return false;
+	const p = statusEvent.safeParse(payload);
+	if (!p.success || p.data.state === "pending") return null;
+	return { name: p.data.context };
 }
 
 export function parseCommand(body: string, number: number): Command | null {
@@ -115,7 +123,9 @@ export function routeEvent(event: string, payload: unknown, allowedOwners: strin
 		return { ...poke, base: p.data.ref.slice("refs/heads/".length) };
 	}
 	if (event === "check_run" || event === "status") {
-		return checkFinished(event, payload) ? { ...poke, base: null } : null;
+		const check = finishedCheck(event, payload);
+		if (!check) return null;
+		return { ...poke, base: null, ...(check.name ? { checks: [check.name] } : {}) };
 	}
 	if (event === "workflow_run") {
 		// Not a poke for the queue: a run that ended in failure may have lost a job.

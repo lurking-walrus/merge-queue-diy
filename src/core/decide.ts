@@ -28,6 +28,21 @@ import type {
 } from "./types";
 import { cleanupKey, isCleanup, NO_REVIEW_REQUIREMENTS } from "./types";
 
+const UNRESOLVED = "unresolved review conversation";
+const APPROVALS = "required approvals";
+const STRICT_PAUSE = "queue paused:";
+
+/**
+ * True when a PR of this queue is waiting on something GitHub sends no webhook
+ * for: its review rules, or `strict` on the base branch. Any look at the queue
+ * may be the one that finds it cleared, so none should be skipped.
+ */
+export function waitsWithoutWebhook(state: QueueState): boolean {
+	return Object.values(state.reported).some((r) =>
+		[UNRESOLVED, APPROVALS, STRICT_PAUSE].some((why) => r.includes(why)),
+	);
+}
+
 export function batchBranch(cfg: RepoConfig, baseBranch: string, id: number): string {
 	return `${cfg.branchPrefix}/${baseBranch}/${id}`;
 }
@@ -115,10 +130,10 @@ export function decide(snap: Snapshot): Step {
 		const why: string[] = [];
 		const open = p.reviews.unresolvedConversations;
 		if (required.resolvedConversations && open > 0) {
-			why.push(`${open} unresolved review conversation${open === 1 ? "" : "s"}`);
+			why.push(`${open} ${UNRESOLVED}${open === 1 ? "" : "s"}`);
 		}
 		if (p.reviews.approvals < required.approvals) {
-			why.push(`${p.reviews.approvals} of ${required.approvals} required approvals`);
+			why.push(`${p.reviews.approvals} of ${required.approvals} ${APPROVALS}`);
 		}
 		return why.length > 0 ? why.join(", ") : null;
 	};
@@ -394,7 +409,7 @@ export function decide(snap: Snapshot): Step {
 }
 
 export function strictSummary(baseBranch: string): string {
-	return `queue paused: ${baseBranch} requires branches to be up to date before merging (strict); turn that off in its ruleset, the queue tests each batch against the latest ${baseBranch} instead`;
+	return `${STRICT_PAUSE} ${baseBranch} requires branches to be up to date before merging (strict); turn that off in its ruleset, the queue tests each batch against the latest ${baseBranch} instead`;
 }
 
 function buildAction(cfg: RepoConfig, baseBranch: string, b: Batch): Action {

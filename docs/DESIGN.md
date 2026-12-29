@@ -86,6 +86,11 @@ flowchart LR
 and enqueues a *poke* `{installation, repo, base}`. It makes no GitHub calls
 and returns in milliseconds.
 
+A finished check's poke carries the check's name. Reconcile does not fan it out
+when `pr_checks` and `required_checks` name no such check, unless a queue is
+waiting on something no webhook announces, such as a resolved conversation
+([ADR-0031](./adr/0031-skip-unwatched-checks.md)).
+
 **Reconcile** treats the event as a hint, not as data. On every poke it:
 
 1. loads the queue record from DynamoDB;

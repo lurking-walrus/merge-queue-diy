@@ -18,7 +18,8 @@
  */
 
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
-import { applyCommand } from "../core/decide";
+import type { RepoConfig } from "../core/config";
+import { applyCommand, waitsWithoutWebhook } from "../core/decide";
 import { type Command, isIdle, type QueueState } from "../core/types";
 import { BaseBranchMissing, RestGitHub } from "../github/adapter";
 import { type ConfigResult, loadRepoConfig } from "../github/config";
@@ -94,6 +95,7 @@ export interface Outcome {
 	kind:
 		| "reconciled"
 		| "fanned-out"
+		| "unwatched-check"
 		| "idle"
 		| "disabled"
 		| "invalid-config"
@@ -135,11 +137,14 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 		};
 	}
 	if (m.base === null) {
+		const config = await repoConfig(deps, kit, m.owner, m.repo);
 		// A repository without a queue has nothing to fan out to: settle it here,
 		// before listing its PRs and sending a poke per base that would each find
 		// the same missing file.
-		if ((await repoConfig(deps, kit, m.owner, m.repo)).kind === "missing") {
-			return { kind: "disabled" };
+		if (config.kind === "missing") return { kind: "disabled" };
+		// Most finished checks are ones no queue waits for: they change no decision.
+		if (!m.command && config.kind === "ok" && m.checks && !watches(config.config, m.checks)) {
+			return unwatchedCheck(deps, m);
 		}
 		return fanOut(deps, kit, m);
 	}
@@ -321,6 +326,32 @@ async function applyStoredCommand(store: QueueStore, command: Command): Promise<
 	await store.save(applyCommand(state, command));
 }
 
+/** `decide` reads these names and no others, on a PR's head and on a batch commit. */
+function watches(config: RepoConfig, checks: string[]): boolean {
+	return checks.some((c) => config.prChecks.includes(c) || config.requiredChecks.includes(c));
+}
+
+/**
+ * Nothing this check says can change a decision. It is still a chance to notice
+ * what no webhook announces, such as a resolved review conversation, so queues
+ * waiting on that are looked at as before.
+ */
+async function unwatchedCheck(deps: ReconcileDeps, m: QueueMessage): Promise<Outcome> {
+	const bases: string[] = [];
+	for (const base of await deps.table.bases(m.owner, m.repo)) {
+		const store = deps.table.queue({ owner: m.owner, repo: m.repo, base }, m.installationId);
+		if (waitsWithoutWebhook(await store.load())) bases.push(base);
+	}
+	if (bases.length === 0) return { kind: "unwatched-check" };
+	await sendToBases(deps, m, bases);
+	return { kind: "fanned-out", bases };
+}
+
+async function sendToBases(deps: ReconcileDeps, m: QueueMessage, bases: Iterable<string>) {
+	const { checks: _, ...poke } = m;
+	for (const base of bases) await deps.outbox.send({ ...poke, base, id: `${m.id}>${base}` });
+}
+
 async function fanOut(deps: ReconcileDeps, kit: Kit, m: QueueMessage): Promise<Outcome> {
 	const at = { owner: m.owner, repo: m.repo };
 	const bases = new Set<string>();
@@ -335,7 +366,7 @@ async function fanOut(deps: ReconcileDeps, kit: Kit, m: QueueMessage): Promise<O
 			for (const p of open) bases.add(p.base.ref);
 		}
 	}
-	for (const base of bases) await deps.outbox.send({ ...m, base, id: `${m.id}>${base}` });
+	await sendToBases(deps, m, bases);
 	return { kind: "fanned-out", bases: [...bases] };
 }
 
@@ -375,6 +406,7 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 		const failed = new Set<string>();
 		const failedGroups = new Set<string>();
 		const superseded = supersededInBatch(event.Records);
+		const checks = checksCovered(event.Records, superseded);
 		for (const record of event.Records) {
 			// Unknown group: treated as one group, the cautious reading.
 			const group = record.attributes?.MessageGroupId ?? "";
@@ -395,6 +427,7 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 				});
 				continue;
 			}
+			if (checks.has(record.messageId)) m = { ...m, checks: checks.get(record.messageId) };
 			const started = performance.now();
 			try {
 				const outcome = await handleMessage(deps, m);
@@ -468,4 +501,30 @@ export function supersededInBatch(records: SQSEvent["Records"]): Map<string, str
 		else skip.set(record.messageId, later);
 	}
 	return skip;
+}
+
+/**
+ * For each message standing in for others, the `checks` it must answer for: all
+ * of theirs, or none at all (undefined: look whatever the names) when any of
+ * them was not about checks only.
+ */
+function checksCovered(
+	records: SQSEvent["Records"],
+	superseded: Map<string, string>,
+): Map<string, string[] | undefined> {
+	const checksOf = new Map<string, string[] | undefined>();
+	for (const r of records) {
+		try {
+			checksOf.set(r.messageId, (JSON.parse(r.body) as QueueMessage).checks);
+		} catch {
+			// Never superseded nor standing in: see supersededInBatch.
+		}
+	}
+	const out = new Map<string, string[] | undefined>();
+	for (const [messageId, by] of superseded) {
+		const mine = out.has(by) ? out.get(by) : checksOf.get(by);
+		const theirs = checksOf.get(messageId);
+		out.set(by, mine && theirs ? [...new Set([...mine, ...theirs])] : undefined);
+	}
+	return out;
 }
