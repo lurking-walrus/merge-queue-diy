@@ -170,6 +170,8 @@ export interface RestGitHubOptions {
 	baseBranch: string;
 	/** This app's id. Scopes check-run lookups to runs the app itself created. */
 	appId?: number;
+	/** Which of these failed checks on a commit are waiting for a re-run (src/lostjobs). */
+	heldChecks?(sha: string, failed: string[]): Promise<Set<string>>;
 }
 
 export class RestGitHub implements GitHubPort {
@@ -178,6 +180,7 @@ export class RestGitHub implements GitHubPort {
 	private readonly owner: string;
 	private readonly repo: string;
 	private readonly appId: number | undefined;
+	private readonly heldChecks: RestGitHubOptions["heldChecks"];
 	/** Commits are immutable, so these are safe to keep for the adapter's lifetime. */
 	private readonly commitInfo = new Map<string, { date: number; tree: string }>();
 	private readonly changedFiles = new Map<string, string[]>();
@@ -188,6 +191,7 @@ export class RestGitHub implements GitHubPort {
 		this.repo = opts.repo;
 		this.baseBranch = opts.baseBranch;
 		this.appId = opts.appId;
+		this.heldChecks = opts.heldChecks;
 	}
 
 	private get at() {
@@ -363,6 +367,15 @@ export class RestGitHub implements GitHubPort {
 		const pending = names.filter((n) => latest.get(n)?.state !== "success");
 		if (pending.length > 0) return { state: "pending", failed: [], pending };
 		return { state: "success", failed: [] };
+	}
+
+	async readBatchChecks(sha: string, names: string[]): Promise<Rollup> {
+		const rollup = await this.readChecks(sha, names);
+		if (rollup.state !== "failure" || !this.heldChecks) return rollup;
+		const held = await this.heldChecks(sha, rollup.failed);
+		const failed = rollup.failed.filter((n) => !held.has(n));
+		if (failed.length > 0) return { state: "failure", failed };
+		return { state: "pending", failed: [], pending: rollup.failed };
 	}
 
 	// --- Build --------------------------------------------------------------

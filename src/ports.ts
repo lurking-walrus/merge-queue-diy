@@ -30,6 +30,11 @@ export interface GitHubPort {
 	/** Rollup of the named checks on a commit. A check that has not reported is pending. */
 	readChecks(sha: string, names: string[]): Promise<Rollup>;
 	/**
+	 * The same for a batch commit, except that a check that failed only because
+	 * its machine went away, and is about to be re-run, is still pending.
+	 */
+	readBatchChecks(sha: string, names: string[]): Promise<Rollup>;
+	/**
 	 * Merge the members, in order, onto `baseSha` on the scratch branch, then
 	 * create `branch` at the result. Must be safe to repeat for the same batch.
 	 */

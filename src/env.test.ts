@@ -40,10 +40,19 @@ describe("loadReconcileEnv", () => {
 		MERGE_QUEUE_QUEUE_URL: "https://sqs.example.test/000000000000/merge-queue.fifo",
 		MERGE_QUEUE_QUEUE_ARN: "arn:aws:sqs:<AWS_REGION>:<AWS_ACCOUNT_ID>:merge-queue.fifo",
 		MERGE_QUEUE_SCHEDULER_ROLE_ARN: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/scheduler",
+		LOST_JOBS_TABLE: "lost-jobs",
 	};
 
 	it("does not need, or read, the webhook secret, and defaults the schedule group", () => {
 		expect(loadReconcileEnv(good).scheduleGroup).toBe("default");
+	});
+
+	it("re-runs lost jobs only on an exact `live`, and never stops the queue over it", () => {
+		const mode = (LOST_JOBS_MODE?: string) =>
+			loadReconcileEnv({ ...good, LOST_JOBS_MODE }).lostJobsMode;
+		expect([mode(), mode(""), mode("Live"), mode("true")]).toEqual(Array(4).fill("dry-run"));
+		expect([mode("live"), mode("off")]).toEqual(["live", "off"]);
+		expect(loadReconcileEnv({ ...good, LOST_JOBS_MAX_PER_HOUR: "x" }).lostJobsMaxPerHour).toBe(20);
 	});
 
 	it("rejects a malformed app id or queue address by name", () => {

@@ -47,6 +47,7 @@ export interface ReconcileLogLine {
 	batch: number | null;
 	actions: Record<string, number>;
 	wakeAfterSeconds: number | null;
+	lostJobs?: { lost: number; rerun: number };
 	fannedOutTo?: string[];
 	/** A fixed sentence from this file, never data. */
 	warning?: string;
@@ -81,6 +82,7 @@ export function reconcileLogLine(
 			),
 		),
 		wakeAfterSeconds: outcome.wakeAfterSeconds ?? null,
+		...(outcome.lostJobs ? { lostJobs: outcome.lostJobs } : {}),
 		...(outcome.bases ? { fannedOutTo: outcome.bases } : {}),
 		...(warning ? { warning } : {}),
 		...(outcome.renamedTo ? { renamedTo: outcome.renamedTo } : {}),

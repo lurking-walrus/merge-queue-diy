@@ -6,7 +6,7 @@ with no fixed monthly charge:
 - two Lambda functions: `Ingest`, behind a public Function URL, and
   `Reconcile`; arm64, no VPC, no provisioned concurrency;
 - an SQS FIFO queue `Pokes` and its dead-letter queue;
-- a DynamoDB table `Queues` (on-demand);
+- two DynamoDB tables, `Queues` and `LostJobs` (on-demand);
 - an EventBridge rule running the sweep every 10 minutes;
 - an EventBridge Scheduler group for wake-ups, plus the IAM role Scheduler
   uses to send them (ADR-0027);
@@ -70,6 +70,7 @@ ideally with required reviewers, then add:
 | `MERGE_QUEUE_APP_ID` | `production` variable | from [github-app.md](./github-app.md). GitHub rejects variable names starting with `GITHUB_`; the workflow passes it to SST as `GITHUB_APP_ID`. |
 | `MERGE_QUEUE_ALLOWED_OWNERS` | `production` variable | `<ORG>`, comma-separated if several |
 | `RESOURCE_OWNER` | `production` variable | optional; the `Owner` tag |
+| `LOST_JOBS_MODE` | `production` variable | optional: `off`, `dry-run` (default) or `live`. Read at deploy time. |
 | `MERGE_QUEUE_ROLE_BOUNDARY_ARN` | `production` **secret** | optional; a permissions boundary for every role the stack creates |
 | `AUTOMATION_APP_CLIENT_ID`, `AUTOMATION_APP_PRIVATE_KEY` | variable; Actions **and** Dependabot secret | a GitHub App (Contents, Pull requests, Workflows: read/write) whose installation token the auto-merge workflows use, so a merge to `main` triggers the deploy. Set at the org level, or per repository. |
 
@@ -101,5 +102,7 @@ webhook URL to it, content type `application/json`, and tick **Active**.
 
 - **Advanced → Recent Deliveries** on the app shows `202` responses.
 - Reconcile writes one JSON log line per reconcile to CloudWatch.
+- With `LOST_JOBS_MODE` at `dry-run`, a `"msg":"lost job"` line says what would
+  have been re-run or refused, and why. Read a few before switching to `live`.
 - A message that fails five times lands in `PokesDeadLetter`; check it now
   and then.

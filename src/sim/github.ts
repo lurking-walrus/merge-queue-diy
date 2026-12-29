@@ -106,6 +106,8 @@ export class SimGitHub implements GitHubPort {
 	private readonly pulls = new Map<number, SimPull>();
 	private readonly results = new Map<string, Record<string, "success" | "failure">>();
 	private readonly pendingCi = new Set<string>();
+	/** Commits whose CI was lost with its machine and is due a re-run. */
+	private readonly awaitingRerun = new Set<string>();
 	private counter = 0;
 	private reviewRules: ReviewRequirements = { ...NO_REVIEW_REQUIREMENTS };
 	private strict = false;
@@ -215,6 +217,24 @@ export class SimGitHub implements GitHubPort {
 		return this.reports.findLast((r) => r.number === number);
 	}
 
+	/** The machine running a batch's CI goes away: its checks fail, a re-run is due. */
+	loseBatchCi(): void {
+		for (const { sha, kind } of this.ciRuns) {
+			if (kind !== "batch" || !this.pendingCi.delete(sha)) continue;
+			this.results.set(sha, { ci: "failure" });
+			this.awaitingRerun.add(sha);
+		}
+	}
+
+	/** The re-run starts: the checks are pending again until `finishCi`. */
+	rerunLostCi(): void {
+		for (const sha of this.awaitingRerun) {
+			this.results.delete(sha);
+			this.pendingCi.add(sha);
+		}
+		this.awaitingRerun.clear();
+	}
+
 	// --- GitHubPort ---------------------------------------------------------
 
 	async readQueue(config: RepoConfig): Promise<QueueRead> {
@@ -252,6 +272,12 @@ export class SimGitHub implements GitHubPort {
 		const pending = names.filter((n) => results[n] === undefined);
 		if (pending.length > 0) return { state: "pending", failed: [], pending };
 		return { state: "success", failed: [] };
+	}
+
+	async readBatchChecks(sha: string, names: string[]): Promise<Rollup> {
+		return this.awaitingRerun.has(sha)
+			? { state: "pending", failed: [], pending: names }
+			: this.readChecks(sha, names);
 	}
 
 	async build(a: ActionOf<"build">): Promise<BuildResult> {

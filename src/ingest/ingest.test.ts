@@ -67,7 +67,23 @@ describe("routeEvent", () => {
 		expect(routeEvent("check_run", run("completed", OWN_CHECK_NAME), allowed)).toBeNull();
 		// Repeats of what completed check runs already say.
 		expect(routeEvent("check_suite", { ...base, action: "completed" }, allowed)).toBeNull();
-		expect(routeEvent("workflow_run", { ...base, action: "completed" }, allowed)).toBeNull();
+	});
+
+	it("routes only a run that ended in failure, as a look for lost jobs", () => {
+		const event = (action: string, conclusion: string | null) => ({
+			...base,
+			action,
+			workflow_run: { id: 77, run_attempt: 2, conclusion },
+		});
+		expect(routeEvent("workflow_run", event("completed", "failure"), allowed)).toMatchObject({
+			base: null,
+			run: { id: 77, attempt: 2 },
+		});
+		for (const c of ["success", "cancelled", "timed_out", "skipped"]) {
+			expect(routeEvent("workflow_run", event("completed", c), allowed)).toBeNull();
+		}
+		expect(routeEvent("workflow_run", event("in_progress", null), allowed)).toBeNull();
+		expect(routeEvent("workflow_run", event("completed", "failure"), ["someone-else"])).toBeNull();
 	});
 
 	it("ignores its own check run under the name the adapter writes", () => {

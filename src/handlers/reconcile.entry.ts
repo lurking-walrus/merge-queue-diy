@@ -9,6 +9,7 @@ import { SQSClient } from "@aws-sdk/client-sqs";
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import { loadReconcileEnv } from "../env";
 import { cachedRepositoryOctokit, currentRepositoryName } from "../github/octokit";
+import { DynamoLedger } from "../lostjobs/ledger";
 import { DynamoQueueTable } from "../store/dynamo";
 import { SchedulerWaker, SqsOutbox } from "./aws";
 import { createReconcileHandler, MissingConfigCache, type ReconcileDeps, sweep } from "./reconcile";
@@ -24,14 +25,20 @@ function build(): ReconcileDeps {
 	const outbox = new SqsOutbox(new SQSClient({}), env.queueUrl);
 	const creds = { appId: env.appId, privateKey: env.privateKey };
 	const github = cachedRepositoryOctokit(creds, now);
+	const dynamo = new DynamoDBClient({});
 	return {
 		appId: Number(env.appId),
 		allowedOwners: env.allowedOwners,
-		table: new DynamoQueueTable(new DynamoDBClient({}), env.table),
+		table: new DynamoQueueTable(dynamo, env.table),
 		github,
 		currentName: (installationId, owner, repo) =>
 			currentRepositoryName(creds, installationId, owner, repo),
 		configCache: new MissingConfigCache(now),
+		lostJobs: {
+			mode: env.lostJobsMode,
+			maxPerHour: env.lostJobsMaxPerHour,
+			ledger: new DynamoLedger(dynamo, env.lostJobsTable),
+		},
 		outbox,
 		waker: new SchedulerWaker(new SchedulerClient({}), outbox, {
 			queueArn: env.queueArn,

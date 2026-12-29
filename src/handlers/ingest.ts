@@ -57,7 +57,9 @@ export function createIngestHandler(deps: IngestDeps) {
 
 		const poke = routeEvent(name, payload, deps.env.allowedOwners);
 		if (!poke) return reply(202, "ignored");
-		await deps.outbox.send({ ...poke, id: `webhook:${delivery}` });
+		// One message per attempt of a run, however often GitHub delivers it.
+		const id = poke.run ? `run:${poke.run.id}:${poke.run.attempt}` : `webhook:${delivery}`;
+		await deps.outbox.send({ ...poke, id });
 		return reply(202, "queued");
 	};
 }
