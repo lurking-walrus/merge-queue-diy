@@ -25,28 +25,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # The checks and the log guard live in gh-automation; this job keeps its
+      # name, so the required check does too. The pattern is this repository's
+      # own list of deploy commands, added to the shared one: a new deploy
+      # command (a script, `tofu apply`) goes here.
+      - uses: lurking-walrus/gh-automation/actions/deploy-guards@cd95c3da321e2d7b0832a4c3b75cf99e5c585898
         with:
-          persist-credentials: false
-
-      - name: Check scripts and workflows for calls that print secrets
-        run: bash scripts/check-deploy-logs.sh
-
-      - name: Test the deploy log guard
-        run: bash scripts/guard-deploy-log.test.sh scripts/guard-deploy-log.sh
-
-      # Fail a workflow whose AWS deploy step (sst deploy, unlock, remove,
-      # refresh or secret) does not go through scripts/guard-deploy-log.sh.
-      - name: Run every AWS deploy step through the log guard
-        run: |
-          set -euo pipefail
-          hits="$(grep -nE '(pnpm|npx)( exec)? sst (deploy|unlock|remove|refresh|secret)([[:space:]]|$)' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | grep -v 'guard-deploy-log\.sh' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
-          if [ -z "$hits" ]; then
-            echo "Every AWS deploy step runs through scripts/guard-deploy-log.sh."
-            exit 0
-          fi
-          while IFS=: read -r file line _; do
-            echo "::error file=${file},line=${line},title=Deploy step without the log guard::Run this step as ./scripts/guard-deploy-log.sh <command>, so output that carries a secret is withheld and fails the deploy."
-          done <<<"$hits"
-          exit 1
+          extra-deploy-pattern: '(pnpm|npx)( exec)? sst (deploy|unlock|remove|refresh|secret)([[:space:]]|$)'
