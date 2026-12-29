@@ -1,0 +1,29 @@
+name: License check
+
+# Checks every production dependency's license against the organization's
+# dependency license policy: allowed passes, review first is listed in the job
+# summary, and owner sign-off or an unknown license is reported with the package
+# and its license. Exceptions go in .github/license-exceptions.json; only the
+# owner adds one.
+#
+# Report-only for now: findings do not fail the job, and the check is not
+# required. Delete the `with:` block below to enforce.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  licenses:
+    uses: lurking-walrus/gh-automation/.github/workflows/license-check.yml@7ed23f66a5b7dba945d3000b3d8eb8297c73abfa # main 2026-12-16 (BlueOak-1.0.0, Claude Agent SDK terms)
+    with:
+      report-only: true
