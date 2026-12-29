@@ -485,12 +485,14 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 /**
  * On its last receive, schedules a message that the sweep cannot recreate to
  * come again later, so that an outage does not lose it: a command, or a failed
- * run. A `/queue` or unfreeze that does not say when it was written is left
- * out, because arriving late it could overrule something newer. True when the
- * message is taken care of.
+ * run, or any poke for a repository with no stored queue, which the sweep does
+ * not visit. A `/queue` or unfreeze that does not say when it was written is
+ * left out, because arriving late it could overrule something newer. True when
+ * the message is taken care of.
  */
 async function deferred(deps: ReconcileDeps, record: SQSEvent["Records"][number]) {
-	if (Number(record.attributes?.ApproximateReceiveCount) < MAX_RECEIVES) return false;
+	// No count (NaN) is not the last receive.
+	if (!(Number(record.attributes?.ApproximateReceiveCount) >= MAX_RECEIVES)) return false;
 	let m: QueueMessage;
 	try {
 		m = JSON.parse(record.body) as QueueMessage;
@@ -499,11 +501,15 @@ async function deferred(deps: ReconcileDeps, record: SQSEvent["Records"][number]
 	}
 	const deferrals = (m.deferrals ?? 0) + 1;
 	const c = m.command;
-	const replayable = m.run || (c && (c.kind === "dequeue" || c.at !== undefined));
-	if (!replayable || deferrals > MAX_DEFERRALS) return false;
+	if (deferrals > MAX_DEFERRALS) return false;
 	const about = { repo: `${m.owner}/${m.repo}`, id: m.id, deferrals };
 	try {
-		await deps.waker.wakeAt({ ...m, deferrals }, deps.now() + DEFER_SECONDS);
+		const replayable = c
+			? c.kind === "dequeue" || c.at !== undefined
+			: m.run || (await deps.table.bases(m.owner, m.repo)).length === 0;
+		if (!replayable) return false;
+		// Deferred pokes of one queue replace each other, so none may be narrow.
+		await deps.waker.wakeAt({ ...m, checks: undefined, deferrals }, deps.now() + DEFER_SECONDS);
 	} catch (e) {
 		deps.log({ level: "error", msg: "could not defer", ...about, detail: errorDetail(e) });
 		return false;

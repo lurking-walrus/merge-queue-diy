@@ -117,7 +117,8 @@ started more than 45 seconds into a batch: the rest go back to the queue.
 dead-lettered; later messages of its group wait, other groups do not. A
 command or a failed run exists only in its message and the sweep cannot
 recreate it, so on the last receive it is scheduled again 30 minutes later,
-up to 24 times. A command carries when its comment was written, and one older
+up to 24 times; so is any poke for a repository with no stored queue, which the
+sweep does not visit. A command carries when its comment was written, and one older
 than what it would undo changes nothing: a `/queue` or `/dequeue` older than
 the last one applied to that PR, or an unfreeze older than the freeze. A message
 that could never succeed is settled instead: a queue whose base branch is gone

@@ -1075,7 +1075,6 @@ describe("a message about to be dead-lettered that no sweep can recreate", () =>
 	});
 
 	it.each([
-		["a poke the sweep repeats", {}],
 		["a /queue of unknown age", { command: { kind: "queue", number: 1 } }],
 		["an unfreeze of unknown age", { command: { kind: "unfreeze" }, base: null }],
 	] as [string, Partial<QueueMessage>][])("does not defer %s", async (_, o) => {
@@ -1083,6 +1082,49 @@ describe("a message about to be dead-lettered that no sweep can recreate", () =>
 		const deps = { ...w.deps, github: async () => Promise.reject(refusal(502)) };
 		expect(await failedIds(deps, [nth(5, w.poke(o))])).toEqual(["m"]);
 		expect(w.wakes).toEqual([]);
+	});
+
+	it.each([
+		["a secondary rate limit", 403, { "retry-after": "60" }],
+		["a 429", 429, {}],
+		["a server error", 502, {}],
+	] as [string, number, Record<string, string>][])(
+		"delivers a poke again later after %s when the sweep does not visit the repository",
+		async (_, status, headers) => {
+			const w = reconcileWorld();
+			github.server.use(
+				http.get(
+					`${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/pulls`,
+					() => HttpResponse.json({ message: "no" }, { status, headers }),
+					{ once: true },
+				),
+			);
+			const m = w.poke({ base: null, checks: ["ci"] });
+
+			expect(await failedIds(w.deps, [nth(5, m)])).toEqual([]);
+
+			// Whichever poke is kept stands for all of them, so it looks at everything.
+			expect(w.wakes.map((x) => x.m)).toEqual([{ ...m, checks: undefined, deferrals: 1 }]);
+		},
+	);
+
+	it("leaves a poke to the sweep when the repository has a stored queue", async () => {
+		const w = reconcileWorld();
+		w.fake.openPull({ "a.txt": "a" });
+		await handleMessage(w.deps, w.poke());
+		const deps = { ...w.deps, github: async () => Promise.reject(refusal(502)) };
+		w.wakes.length = 0;
+		expect(await failedIds(deps, [nth(5, w.poke())])).toEqual(["m"]);
+		expect(w.wakes).toEqual([]);
+	});
+
+	it("keeps the poke with SQS when the stored queues cannot be read", async () => {
+		const w = reconcileWorld();
+		const table = Object.assign(Object.create(w.table), {
+			bases: async () => Promise.reject(new Error("throttled")),
+		});
+		const deps = { ...w.deps, table, github: async () => Promise.reject(refusal(502)) };
+		expect(await failedIds(deps, [nth(5, w.poke())])).toEqual(["m"]);
 	});
 
 	it("does not keep one for a repository that has disappeared", async () => {
