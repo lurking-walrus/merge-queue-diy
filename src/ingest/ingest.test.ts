@@ -113,6 +113,19 @@ describe("routeEvent", () => {
 		comment: { body, author_association },
 	});
 
+	it("says when the command was written", () => {
+		const written = comment("/queue", "MEMBER");
+		const payload = {
+			...written,
+			comment: { ...written.comment, created_at: "2026-01-02T03:04:05Z" },
+		};
+		expect(routeEvent("issue_comment", payload, allowed)?.command).toEqual({
+			kind: "queue",
+			number: 9,
+			at: Date.parse("2026-01-02T03:04:05Z") / 1000,
+		});
+	});
+
 	it("turns a collaborator's command comment into a command", () => {
 		expect(routeEvent("issue_comment", comment("/queue", "MEMBER"), allowed)?.command).toEqual({
 			kind: "queue",

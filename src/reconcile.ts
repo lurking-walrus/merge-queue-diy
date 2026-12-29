@@ -87,6 +87,10 @@ export async function reconcile(
 	});
 
 	const save = async () => {
+		if (state.frozen === null) delete state.frozenSince;
+		else if (state.frozenSince?.reason !== state.frozen) {
+			state.frozenSince = { reason: state.frozen, at: now };
+		}
 		// Nothing to remember: forget the queue rather than store an empty one.
 		if (isIdle(state)) await store.discard();
 		else await store.save(state);

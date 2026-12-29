@@ -303,6 +303,61 @@ describe("applyCommand", () => {
 		const back = applyCommand(held, { kind: "queue", number: 1 });
 		expect(decide(snap({ pulls: [pull(1)], state: back })).state.entries).toHaveLength(1);
 	});
+
+	const queue = (at?: number) => ({ kind: "queue" as const, number: 1, at });
+	const dequeue = (at?: number) => ({ kind: "dequeue" as const, number: 1, at });
+
+	it("ignores a /queue written before the /dequeue it arrives after", () => {
+		const held = applyCommand(emptyState(), dequeue(200));
+		expect(applyCommand(held, queue(100))).toEqual(held);
+		expect(applyCommand(held, queue(300)).held).toEqual([]);
+	});
+
+	it("ignores a /dequeue written before the /queue it arrives after", () => {
+		const queued = applyCommand(emptyState(), queue(200));
+		expect(applyCommand(queued, dequeue(100))).toEqual(queued);
+		expect(applyCommand(queued, dequeue(300)).held).toEqual([1]);
+	});
+
+	it("lets /dequeue win two commands of the same second, in either order", () => {
+		for (const [a, b] of [
+			[queue(100), dequeue(100)],
+			[dequeue(100), queue(100)],
+		] as const) {
+			expect(applyCommand(applyCommand(emptyState(), a), b).held).toEqual([1]);
+		}
+	});
+
+	it("orders each PR's commands on their own", () => {
+		const held = applyCommand(emptyState(), dequeue(200));
+		expect(applyCommand(held, { kind: "queue", number: 2, at: 100 }).requested).toEqual([2]);
+	});
+
+	it("applies a command that carries no time, or finds none stored", () => {
+		const fromLive: QueueState = { ...emptyState(), held: [1] };
+		expect(applyCommand(fromLive, queue(100)).held).toEqual([]);
+		expect(applyCommand(applyCommand(emptyState(), dequeue(200)), queue()).held).toEqual([]);
+	});
+
+	it("does not remember command times for good", () => {
+		const old = applyCommand(emptyState(), dequeue(100));
+		const later = applyCommand(old, { kind: "queue", number: 2, at: 100 + 15 * 86_400 });
+		expect(Object.keys(later.commandedAt ?? {})).toEqual(["2"]);
+	});
+
+	it("does not let an unfreeze written before the freeze clear it", () => {
+		const frozen: QueueState = {
+			...emptyState(),
+			frozen: "trees differ",
+			frozenSince: { reason: "trees differ", at: 200 },
+		};
+		expect(applyCommand(frozen, { kind: "unfreeze", at: 100 }).frozen).toBe("trees differ");
+		expect(applyCommand(frozen, { kind: "unfreeze", at: 300 }).frozen).toBeNull();
+		expect(applyCommand(frozen, { kind: "unfreeze" }).frozen).toBeNull();
+		// A stamp left over from another freeze says nothing about this one.
+		const stale = { ...frozen, frozen: "another" };
+		expect(applyCommand(stale, { kind: "unfreeze", at: 100 }).frozen).toBeNull();
+	});
 });
 
 describe("parseRepoConfig", () => {

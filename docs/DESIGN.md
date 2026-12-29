@@ -112,10 +112,11 @@ makes the service safe to run on at-least-once delivery.
 
 **Failures.** A message that throws is redelivered, up to five times, then
 dead-lettered; later messages of its group wait, other groups do not. A
-`/dequeue` or a failed run exists only in its message and the sweep cannot
+command or a failed run exists only in its message and the sweep cannot
 recreate it, so on the last receive it is scheduled again 30 minutes later,
-up to 24 times. A lost `/queue` or unfreeze is not replayed (arriving late, it
-could overrule a newer `/dequeue`); it has to be repeated by hand. A message
+up to 24 times. A command carries when its comment was written, and one older
+than what it would undo changes nothing: a `/queue` or `/dequeue` older than
+the last one applied to that PR, or an unfreeze older than the freeze. A message
 that could never succeed is settled instead: a queue whose base branch is gone
 with no open PR is forgotten, as is one stored under a renamed repository's old
 name. A repository the installation cannot see is skipped and its state kept.
