@@ -40,15 +40,11 @@ export function parseConfigText(text: string): ConfigResult {
 }
 
 export async function loadRepoConfig(kit: Kit, owner: string, repo: string): Promise<ConfigResult> {
-	const { data: info } = await kit.rest.repos.get({ owner, repo });
 	let content: string;
 	try {
-		const { data } = await kit.rest.repos.getContent({
-			owner,
-			repo,
-			path: CONFIG_PATH,
-			ref: info.default_branch,
-		});
+		// No `ref`: GitHub then serves the default branch, so asking for its name
+		// first would be a second request on nearly every poke.
+		const { data } = await kit.rest.repos.getContent({ owner, repo, path: CONFIG_PATH });
 		if (Array.isArray(data) || data.type !== "file" || !("content" in data)) {
 			return { kind: "invalid", reason: `${CONFIG_PATH} is not a file` };
 		}

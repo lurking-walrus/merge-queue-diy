@@ -656,6 +656,13 @@ describe("repository config", () => {
 		});
 	});
 
+	it("takes one request, leaving the branch to GitHub's default", async () => {
+		const { fake } = world();
+		fake.files.set(CONFIG_PATH, "required_checks: [ci]\n");
+		await loadRepoConfig(kit(), FAKE_OWNER, FAKE_REPO);
+		expect(fake.requests).toEqual([`GET /contents/${CONFIG_PATH}`]);
+	});
+
 	it("explains an invalid file instead of throwing", async () => {
 		const { fake } = world();
 		fake.files.set(CONFIG_PATH, "required_checks: [ci]\nbatch_sise: 3\n");
