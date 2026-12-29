@@ -5,11 +5,21 @@
  * the next one (docs/DESIGN.md §4), whereas a blind retry of a non-idempotent
  * call — a squash merge whose response was lost, say — would act twice. The
  * queue's own redelivery is the only retry.
+ *
+ * A request is given up on after REQUEST_TIMEOUT_MS. Without that, one GitHub
+ * never answers holds the function until it times out, and the whole batch is
+ * redelivered. GitHub itself ends a request after 10 seconds.
  */
 
 import { App, Octokit } from "octokit";
 
+export const REQUEST_TIMEOUT_MS = 15_000;
+
 export const QueueOctokit = Octokit.defaults({
+	request: {
+		fetch: (url: string, init: RequestInit) =>
+			globalThis.fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }),
+	},
 	retry: { enabled: false },
 	throttle: { enabled: false },
 });

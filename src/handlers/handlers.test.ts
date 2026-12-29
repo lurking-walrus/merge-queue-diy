@@ -1147,6 +1147,50 @@ describe("a message about to be dead-lettered that no sweep can recreate", () =>
 	});
 });
 
+describe("a batch that would outlast the function", () => {
+	it("hands back the messages it has no time for, without starting them", async () => {
+		const w = reconcileWorld();
+		w.fake.openPull({ "a.txt": "a" });
+		let asked = 0;
+		const deps: ReconcileDeps = {
+			...w.deps,
+			github: async (id, repo) => {
+				asked++;
+				w.fake.now += 50;
+				return w.deps.github(id, repo);
+			},
+		};
+		const records = [
+			rec("first", w.poke()),
+			rec("late", w.poke({ base: "release", id: "webhook:2" })),
+			rec("later", w.poke({ base: null, id: "webhook:3" })),
+		];
+
+		expect(await failedIds(deps, records)).toEqual(["late", "later"]);
+		expect(asked).toBe(1);
+		expect(w.logs.filter((l) => l.level === "error")).toEqual([]);
+	});
+
+	it("still saves a /dequeue it has no time for on its last receive", async () => {
+		const w = reconcileWorld();
+		const deps: ReconcileDeps = {
+			...w.deps,
+			github: async (id, repo) => {
+				w.fake.now += 50;
+				return w.deps.github(id, repo);
+			},
+		};
+		const m = w.poke({ command: { kind: "dequeue", number: 1 }, base: null, id: "webhook:c" });
+		const last = {
+			...rec("late", m),
+			attributes: { MessageGroupId: messageGroupId(m), ApproximateReceiveCount: "5" },
+		} as SQSEvent["Records"][number];
+
+		expect(await failedIds(deps, [rec("first", w.poke()), last])).toEqual([]);
+		expect(w.wakes.map((x) => x.m.id)).toContain("webhook:c");
+	});
+});
+
 describe("a repository that cannot get a token", () => {
 	const OLD = "old-widgets";
 	const key = (base: string, repo = OLD) => ({ owner: FAKE_OWNER, repo, base });

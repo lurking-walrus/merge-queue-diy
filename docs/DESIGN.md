@@ -110,6 +110,9 @@ A missed, duplicated, or out-of-order webhook therefore cannot corrupt
 anything; the 10-minute sweep repairs a missed one. This is the property that
 makes the service safe to run on at-least-once delivery.
 
+**Time.** A GitHub request is given up on after 15 seconds, and no message is
+started more than 45 seconds into a batch: the rest go back to the queue.
+
 **Failures.** A message that throws is redelivered, up to five times, then
 dead-lettered; later messages of its group wait, other groups do not. A
 command or a failed run exists only in its message and the sweep cannot

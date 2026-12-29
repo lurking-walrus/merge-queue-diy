@@ -408,8 +408,16 @@ export async function sweep(deps: ReconcileDeps): Promise<number> {
  * keep ordering. Other groups carry on: handing theirs back too would use up
  * their receives on another queue's failure until they were dead-lettered.
  */
+/**
+ * No message is started this long after a batch began: half of the function's
+ * timeout in sst.config.ts. A timeout redelivers the whole batch, the finished
+ * messages included.
+ */
+export const START_WITHIN_SECONDS = 45;
+
 export function createReconcileHandler(deps: ReconcileDeps) {
 	return async (event: SQSEvent): Promise<SQSBatchResponse> => {
+		const began = deps.now();
 		const failed = new Set<string>();
 		const failedGroups = new Set<string>();
 		const superseded = supersededInBatch(event.Records);
@@ -423,6 +431,11 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 				continue;
 			}
 			if (superseded.has(record.messageId)) continue;
+			if (deps.now() - began >= START_WITHIN_SECONDS) {
+				failedGroups.add(group);
+				if (!(await deferred(deps, record))) failed.add(record.messageId);
+				continue;
+			}
 			let m: QueueMessage;
 			try {
 				m = JSON.parse(record.body) as QueueMessage;
