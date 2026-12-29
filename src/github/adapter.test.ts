@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 import { HttpResponse, http } from "msw";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { parseRepoConfig } from "../core/config";
 import type { Action } from "../core/types";
 import { PR_READ_CONCURRENCY, renderEjection } from "./adapter";
@@ -715,5 +715,19 @@ describe("reading a queue", () => {
 		expect(peak).toBe(PR_READ_CONCURRENCY);
 		expect(read.pulls.map((p) => p.number).sort((a, b) => a - b)).toEqual(numbers);
 		expect(read.pulls.map((p) => p.headSha)).toEqual(read.pulls.map((p) => fake.headOf(p.number)));
+	});
+});
+
+describe("a request GitHub does not answer", () => {
+	it("is given up on, as a server error", async () => {
+		const timeout = vi
+			.spyOn(AbortSignal, "timeout")
+			.mockReturnValue(AbortSignal.abort(new DOMException("too slow", "TimeoutError")));
+		const kit = new QueueOctokit({ auth: "test-token" });
+		await expect(
+			kit.rest.repos.get({ owner: "example-org", repo: "widgets" }),
+		).rejects.toMatchObject({ status: 500 });
+		expect(timeout).toHaveBeenCalledWith(15_000);
+		timeout.mockRestore();
 	});
 });
