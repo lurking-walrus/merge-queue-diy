@@ -52,7 +52,18 @@ describe("routeEvent", () => {
 
 	it("pokes every queue in the repo when a check finishes, and only then", () => {
 		const run = (action: string, name = "ci") => ({ ...base, action, check_run: { name } });
-		expect(routeEvent("check_run", run("completed"), allowed)).toEqual({ ...poke, base: null });
+		// The finished check is named, so reconcile can tell whether anyone waits for it.
+		expect(routeEvent("check_run", run("completed"), allowed)).toEqual({
+			...poke,
+			base: null,
+			checks: ["ci"],
+		});
+		expect(routeEvent("status", { ...base, state: "failure", context: "lint" }, allowed)).toEqual({
+			...poke,
+			base: null,
+			checks: ["lint"],
+		});
+		// No name to judge by: always looked at.
 		expect(routeEvent("status", { ...base, state: "failure" }, allowed)).toEqual({
 			...poke,
 			base: null,

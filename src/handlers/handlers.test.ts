@@ -10,6 +10,7 @@ import type { LambdaFunctionURLEvent, SQSEvent } from "aws-lambda";
 import { mockClient } from "aws-sdk-client-mock";
 import { HttpResponse, http } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { strictSummary } from "../core/decide";
 import type { QueueState } from "../core/types";
 import { RestGitHub } from "../github/adapter";
 import { CONFIG_PATH } from "../github/config";
@@ -634,6 +635,99 @@ describe("reconcile handler", () => {
 		const handled = w.logs.filter((l) => l.msg === "reconcile").map((l) => l.trigger);
 		expect(handled).toHaveLength(3);
 		expect(w.logs.filter((l) => l.msg === "coalesced")).toHaveLength(2);
+	});
+
+	describe("a finished check", () => {
+		const config =
+			"mode: enforce\nrequired_checks: [ci]\npr_checks: [pr-only]\nsettle_seconds: 0\n";
+		const world = () => {
+			const w = reconcileWorld(config);
+			const pr = w.fake.openPull({ "a.txt": "a" });
+			const check = (checks: string[] | undefined, o: Partial<QueueMessage> = {}) =>
+				w.poke({ base: null, id: "webhook:c1", ...(checks ? { checks } : {}), ...o });
+			return { ...w, pr, check };
+		};
+
+		it.each([
+			["a required check", ["ci"]],
+			["a check required of PRs only", ["pr-only"]],
+			["one of several that is waited for", ["docs", "ci"]],
+			["nothing named", undefined],
+		])("fans out for %s", async (_, checks) => {
+			const w = world();
+			expect(await handleMessage(w.deps, w.check(checks))).toEqual({
+				kind: "fanned-out",
+				bases: ["main"],
+			});
+			expect(w.sent).toEqual([w.poke({ id: "webhook:c1>main" })]);
+		});
+
+		it("is not fanned out when no queue waits for it", async () => {
+			const w = world();
+			expect(await handleMessage(w.deps, w.check(["docs"]))).toEqual({ kind: "unwatched-check" });
+			expect(w.sent).toEqual([]);
+			expect(w.fake.requests.some((r) => r.startsWith("GET /pulls"))).toBe(false);
+		});
+
+		it("is fanned out whatever its name when the config file is invalid", async () => {
+			const w = reconcileWorld("required_checks: [ci]\nbatch_sise: 3\n");
+			w.fake.openPull({ "a.txt": "a" });
+			const out = await handleMessage(w.deps, w.poke({ base: null, checks: ["docs"] }));
+			expect(out.kind).toBe("fanned-out");
+		});
+
+		// Nothing announces these clearing, so any look may be the one that finds it.
+		it.each([
+			["an unresolved review conversation", "[shadow] 1 unresolved review conversation"],
+			["missing approvals", "waiting: 0 of 1 required approvals"],
+			["strict", strictSummary("release")],
+		])("still looks at a queue waiting on %s", async (_, summary) => {
+			const w = world();
+			const release = w.table.queue({ owner: FAKE_OWNER, repo: FAKE_REPO, base: "release" }, 42);
+			const state = await release.load();
+			await release.save({ ...state, reported: { "7": `abc|waiting|${summary}|enforce` } });
+
+			expect(await handleMessage(w.deps, w.check(["docs"]))).toEqual({
+				kind: "fanned-out",
+				bases: ["release"],
+			});
+		});
+
+		it("answers for every check of the pokes it stands in for", async () => {
+			const outcomes = async (...checks: (string[] | undefined)[]) => {
+				const w = world();
+				const records = checks.map((c, i) => rec(`m${i}`, w.check(c, { id: `webhook:${i}` })));
+				await createReconcileHandler(w.deps)({ Records: records });
+				return w.logs.filter((l) => l.msg === "reconcile").map((l) => l.outcome);
+			};
+			// The awaited one comes first, and is skipped for the later, unawaited one.
+			expect(await outcomes(["ci"], ["docs"])).toEqual(["fanned-out"]);
+			expect(await outcomes(["docs"], ["ci"], ["lint"])).toEqual(["fanned-out"]);
+			// A sweep or a PR event in the burst still looks.
+			expect(await outcomes(undefined, ["docs"])).toEqual(["fanned-out"]);
+			expect(await outcomes(["docs"], undefined)).toEqual(["fanned-out"]);
+			expect(await outcomes(["docs"], ["lint"])).toEqual(["unwatched-check"]);
+		});
+
+		it("lands a batch from its own check events, ignoring the others", async () => {
+			const w = world();
+			const deliver = async (m: QueueMessage) => {
+				w.sent.push(m);
+				for (let next = w.sent.shift(); next; next = w.sent.shift()) {
+					await handleMessage(w.deps, next);
+				}
+			};
+			w.fake.addCheckRun(w.fake.headOf(w.pr), "pr-only", "success");
+			w.fake.finishCi();
+			await deliver(w.check(["ci"]));
+			expect(w.fake.branchNames()).toContain("mq/main/1");
+
+			w.fake.finishCi();
+			await deliver(w.check(["docs"], { id: "webhook:c2" }));
+			expect(w.fake.pullState(w.pr)).toBe("open");
+			await deliver(w.check(["ci"], { id: "webhook:c3" }));
+			expect(w.fake.pullState(w.pr)).toBe("merged");
+		});
 	});
 
 	it("sweeps each repository with a stored queue once, and the fan-out reaches every queue", async () => {
