@@ -329,7 +329,8 @@ Conversations and approvals are read with one GraphQL query per 50 open PRs,
 and only when a rule requires them. Classic branch protection is not readable
 without the Administration permission; on such a repository set what you need
 by hand, or `none` to ignore review rules altogether. Unreadable rules count
-as none. Code-owner review, last-push approval and stale-review dismissal are
+as none; a read refused by a rate limit fails the message instead, and is
+retried. Code-owner review, last-push approval and stale-review dismissal are
 not modelled yet: a PR held back only by those is still queued and is ejected
 if GitHub refuses the merge. The
 fast path (§5) applies only when `pr_checks` covers every `required_checks`

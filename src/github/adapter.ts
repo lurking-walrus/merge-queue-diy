@@ -308,7 +308,9 @@ export class RestGitHub implements GitHubPort {
 				per_page: 100,
 			});
 		} catch (e) {
-			if (httpStatus(e) === 403 || httpStatus(e) === 404) {
+			// A rate limit is also a 403. Reading it as "no rules" would let the queue
+			// merge what GitHub refuses, and eject the PR for it.
+			if ((httpStatus(e) === 403 && !isRateLimit(e)) || httpStatus(e) === 404) {
 				return { reviews: NO_REVIEW_REQUIREMENTS, strict: false };
 			}
 			throw e;
