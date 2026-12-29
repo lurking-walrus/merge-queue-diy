@@ -404,6 +404,37 @@ describe("reconcile handler", () => {
 		},
 	);
 
+	it.each([
+		[
+			"a secondary rate limit",
+			"You have exceeded a secondary rate limit.",
+			{ "retry-after": "60" },
+		],
+		["a primary rate limit", "Forbidden", { "x-ratelimit-remaining": "0" }],
+	] as [string, string, Record<string, string>][])(
+		"does not take %s on the branch rules to mean there are none",
+		async (_, message, headers) => {
+			const w = reconcileWorld();
+			w.fake.requireReviews({ resolvedConversations: true });
+			const pr = w.fake.openPull({ "a.txt": "a" });
+			w.fake.openConversation(pr);
+			w.fake.finishCi();
+			github.server.use(
+				http.get(
+					`${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/rules/branches/*`,
+					() => refusal(403, message, headers),
+					{ once: true },
+				),
+			);
+
+			await expect(handleMessage(w.deps, w.poke())).rejects.toMatchObject({ status: 403 });
+
+			expect(w.fake.pullState(pr)).toBe("open");
+			expect(w.fake.requests.filter((r) => r.startsWith("PUT "))).toEqual([]);
+			expect(w.fake.comments).toEqual([]);
+		},
+	);
+
 	it("retries a report that hit a rate limit", async () => {
 		const w = reconcileWorld("mode: enforce\nrequired_checks: [ci]\nsettle_seconds: 120\n");
 		w.fake.openPull({ "a.txt": "a" });
