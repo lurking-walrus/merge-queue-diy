@@ -2,6 +2,9 @@
 
 This project's agent guidance lives in [`CLAUDE.md`](./CLAUDE.md) — read it first.
 
+[`PROJECT_CONTEXT.md`](./PROJECT_CONTEXT.md) records this project's purpose, data,
+authority boundaries and verification. Read it before changing anything.
+
 Quick pointers for any coding agent:
 
 - **What this is:** a merge queue GitHub App. Design in `docs/DESIGN.md`.
