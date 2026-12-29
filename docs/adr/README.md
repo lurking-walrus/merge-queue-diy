@@ -61,3 +61,4 @@ Each record uses a short [MADR](https://adr.github.io/madr/)-style template:
 | [0027](./0027-wake-ups-and-queue-fan-out.md) | Wake-ups through EventBridge Scheduler; "every base" pokes are only fanned out | Accepted (sweep paragraph superseded by ADR-0029) |
 | [0028](./0028-package-manager-pnpm-12.md) | Pin pnpm 12.x via `packageManager` | Proposed |
 | [0029](./0029-sweep-pokes-each-repository-once.md) | The sweep pokes each repository once | Accepted |
+| [0030](./0030-rerun-lost-jobs.md) | Re-run a CI job once when its machine went away | Accepted |

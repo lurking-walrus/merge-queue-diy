@@ -22,18 +22,23 @@ the organization that owns the repositories, and set:
 | Pull requests | Read and write | listing, merging and commenting on PRs |
 | Checks | Read and write | the `merge-queue` check run; reading CI check runs |
 | Commit statuses | Read-only | CI that reports through legacy statuses |
-| Actions | Read and write | cancelling superseded workflow runs |
+| Actions | Read and write | cancelling superseded workflow runs; re-running lost jobs ([ADR-0030](../adr/0030-rerun-lost-jobs.md)) |
 | Workflows | Read and write | without it, a batch containing a `.github/workflows/**` change cannot be pushed |
-| Issues | Read and write | the "queue frozen" issue; ejection comments go through the issues API |
+| Issues | Read and write | the "queue frozen" and lost-jobs issues; ejection comments go through the issues API |
 | Metadata | Read-only | mandatory |
 
 ## Events
 
 Subscribe to: **Pull request**, **Push**, **Check run**, **Status**,
-**Issue comment**, **Installation repositories**. Only a check that *finished*
-pokes the queue (a completed check run other than its own, a status that is no
-longer pending); **Check suite** and **Workflow run** add nothing and can be
-left off.
+**Issue comment**, **Workflow run**, **Installation repositories**. Only a check
+that *finished* pokes the queue (a completed check run other than its own, a
+status that is no longer pending); **Check suite** adds nothing and can be left
+off. **Workflow run** is only used to re-run lost jobs
+([ADR-0030](../adr/0030-rerun-lost-jobs.md)).
+
+Keep the default workflow permission (Settings → Actions → General) at **Read
+repository contents**: a workflow that declares no `permissions` is taken to
+have only that.
 
 ## After creating it
 
@@ -44,6 +49,6 @@ left off.
    git-ignored. Delete the local file once the secret is set.
 3. **Install** the app on the account and choose **only the repositories**
    you want queued. Installing on more is harmless: a repository without
-   `.github/merge-queue.yml` is ignored.
+   `.github/merge-queue.yml` has no queue, and only has its lost jobs re-run.
 4. The account login goes in `MERGE_QUEUE_ALLOWED_OWNERS`. Events from any
    other installation are dropped.

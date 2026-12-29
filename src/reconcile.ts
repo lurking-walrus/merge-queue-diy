@@ -154,7 +154,7 @@ export async function reconcile(
 		const { baseSha, pulls, reviewRequirements } = read;
 		strictChecks = read.strictChecks;
 		const testing = state.batch?.status === "testing" ? state.batch.sha : null;
-		const batchChecks = testing ? await port.readChecks(testing, config.requiredChecks) : null;
+		const batchChecks = testing ? await port.readBatchChecks(testing, config.requiredChecks) : null;
 
 		const step = decide({
 			now,

@@ -35,5 +35,6 @@ export function adapterFor(fake: FakeGitHub): RestGitHub {
 		repo: FAKE_REPO,
 		baseBranch: fake.baseBranch,
 		appId: FAKE_APP_ID,
+		heldChecks: async (sha, failed) => new Set(fake.awaitingRerun.has(sha) ? failed : []),
 	});
 }

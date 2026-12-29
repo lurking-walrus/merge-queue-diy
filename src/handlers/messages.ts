@@ -12,7 +12,7 @@ import type { Poke } from "../ingest/route";
 
 export interface QueueMessage extends Poke {
 	/**
-	 * Why this poke exists: `webhook:<delivery id>`, `wake:<epoch>`,
+	 * Why this poke exists: `webhook:<delivery id>`, `run:<id>:<attempt>`, `wake:<epoch>`,
 	 * `sweep:<epoch>`, or a parent id plus `>base` for a fan-out.
 	 */
 	id: string;
@@ -22,9 +22,11 @@ export interface QueueMessage extends Poke {
  * One group per queue (repository + base branch), so at most one reconcile
  * runs per queue. A poke for "every base" gets its own group and is only
  * ever fanned out, never reconciled, so it cannot race a queue's own group.
+ * Failed runs have a third group per repository: they are handled one at a time,
+ * and one that keeps failing holds up no queue.
  */
-export function messageGroupId(m: Pick<Poke, "owner" | "repo" | "base">): string {
-	const readable = `${m.owner}/${m.repo}#${m.base ?? "*"}`.toLowerCase();
+export function messageGroupId(m: Pick<Poke, "owner" | "repo" | "base" | "run">): string {
+	const readable = `${m.owner}/${m.repo}${m.run ? "!runs" : `#${m.base ?? "*"}`}`.toLowerCase();
 	// SQS allows up to 128 printable ASCII characters; anything else is hashed.
 	if (/^[\x21-\x7e]{1,128}$/.test(readable)) return readable;
 	return `sha256:${createHash("sha256").update(readable).digest("hex")}`;

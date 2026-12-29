@@ -80,6 +80,7 @@ jobs:
           MERGE_QUEUE_ALLOWED_OWNERS: ${{ vars.MERGE_QUEUE_ALLOWED_OWNERS }}
           RESOURCE_OWNER: ${{ vars.RESOURCE_OWNER }}
           MERGE_QUEUE_ROLE_BOUNDARY_ARN: ${{ secrets.MERGE_QUEUE_ROLE_BOUNDARY_ARN }}
+          LOST_JOBS_MODE: ${{ vars.LOST_JOBS_MODE }}
         # scripts/guard-deploy-log.sh withholds any line that carries a Lambda
         # environment or a secret value and fails the step if one appears.
         run: ./scripts/guard-deploy-log.sh pnpm sst deploy --stage production

@@ -1,7 +1,7 @@
 /**
  * An in-memory DynamoDB for tests: intercepts the document client and
- * implements the five commands the store uses, including its two condition
- * expressions. Test support only.
+ * implements the commands the store and the lost-job ledger use, including
+ * their condition expressions. Test support only.
  */
 
 import { ConditionalCheckFailedException, DynamoDBClient } from "@aws-sdk/client-dynamodb";
@@ -12,6 +12,7 @@ import {
 	PutCommand,
 	QueryCommand,
 	ScanCommand,
+	UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 
@@ -47,6 +48,26 @@ export function memoryDynamo() {
 			});
 		}
 		items.set(k, structuredClone(input.Item));
+		return {};
+	});
+	// The ledger's two updates: `SET #s = :s`, and the hourly counter.
+	mock.on(UpdateCommand).callsFake((input) => {
+		const k = key(input.Key.pk, input.Key.sk);
+		const v = input.ExpressionAttributeValues;
+		const item: Item = items.get(k) ?? { ...input.Key };
+		if (input.UpdateExpression === "SET #s = :s") item.state = v[":s"];
+		else {
+			const used = Number(item.used ?? 0);
+			if (item.used !== undefined && used > v[":room"]) {
+				throw new ConditionalCheckFailedException({
+					message: "The conditional request failed",
+					$metadata: {},
+				});
+			}
+			item.used = used + v[":n"];
+			item.expiresAt = v[":e"];
+		}
+		items.set(k, item);
 		return {};
 	});
 	mock.on(DeleteCommand).callsFake((input) => {

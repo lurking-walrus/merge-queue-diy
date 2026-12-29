@@ -42,6 +42,11 @@ const reconcileSchema = z.object({
 		.string()
 		.optional()
 		.transform((g) => g || "default"),
+	LOST_JOBS_TABLE: z.string().min(1),
+	// Anything but an exact "live" changes nothing on GitHub. A bad value must not
+	// stop the merge queue, which shares this function; the deploy refuses it.
+	LOST_JOBS_MODE: z.enum(["off", "dry-run", "live"]).catch("dry-run"),
+	LOST_JOBS_MAX_PER_HOUR: z.coerce.number().int().min(1).max(200).catch(20),
 });
 
 export interface IngestEnv {
@@ -59,6 +64,9 @@ export interface ReconcileEnv {
 	queueArn: string;
 	schedulerRoleArn: string;
 	scheduleGroup: string;
+	lostJobsTable: string;
+	lostJobsMode: "off" | "dry-run" | "live";
+	lostJobsMaxPerHour: number;
 }
 
 type Source = Record<string, string | undefined>;
@@ -93,6 +101,9 @@ export function loadReconcileEnv(source: Source = process.env): ReconcileEnv {
 		queueArn: e.MERGE_QUEUE_QUEUE_ARN,
 		schedulerRoleArn: e.MERGE_QUEUE_SCHEDULER_ROLE_ARN,
 		scheduleGroup: e.MERGE_QUEUE_SCHEDULE_GROUP,
+		lostJobsTable: e.LOST_JOBS_TABLE,
+		lostJobsMode: e.LOST_JOBS_MODE,
+		lostJobsMaxPerHour: e.LOST_JOBS_MAX_PER_HOUR,
 	};
 }
 

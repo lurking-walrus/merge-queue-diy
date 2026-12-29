@@ -23,6 +23,7 @@ import { type Command, isIdle, type QueueState } from "../core/types";
 import { BaseBranchMissing, RestGitHub } from "../github/adapter";
 import { type ConfigResult, loadRepoConfig } from "../github/config";
 import { httpStatus, type Kit } from "../github/octokit";
+import { LostJobs, type LostJobsConfig } from "../lostjobs/rerun";
 import { type QueueStore, SendRefused } from "../ports";
 import { reconcile } from "../reconcile";
 import { type QueueKey, type StoredQueue, VersionConflict } from "../store/dynamo";
@@ -53,6 +54,8 @@ export interface ReconcileDeps {
 	log(line: Record<string, unknown>): void;
 	/** Remembers repositories with no config file for a few minutes; see MissingConfigCache. */
 	configCache?: MissingConfigCache;
+	/** Re-running jobs whose machine went away. Absent: off. */
+	lostJobs?: LostJobsConfig;
 }
 
 /** How long "this repository has no `.github/merge-queue.yml`" is believed without asking again. */
@@ -97,11 +100,14 @@ export interface Outcome {
 		| "not-allowed"
 		| "renamed"
 		| "unreachable"
-		| "base-deleted";
+		| "base-deleted"
+		| "run-checked";
 	/** The repository's new `owner/name`, when `renamed`. */
 	renamedTo?: string;
 	/** Why GitHub refused, when `unreachable`. */
 	error?: string;
+	/** Lost jobs found in a failed run, and how many were (or would be) re-run. */
+	lostJobs?: { lost: number; rerun: number };
 	wakeAfterSeconds?: number | null;
 	bases?: string[];
 	/** Effects executed, by type. */
@@ -119,6 +125,14 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 		kit = await deps.github(m.installationId, m.repo);
 	} catch (e) {
 		return tokenRefused(deps, m, e);
+	}
+	const lostJobs = lostJobsFor(deps, kit, m);
+	if (m.run) {
+		// For every repository the App is on, with or without a queue.
+		return {
+			kind: "run-checked",
+			lostJobs: (await lostJobs?.handleRun(m.run)) ?? { lost: 0, rerun: 0 },
+		};
 	}
 	if (m.base === null) {
 		// A repository without a queue has nothing to fan out to: settle it here,
@@ -161,6 +175,7 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 		repo: m.repo,
 		baseBranch: base,
 		appId: deps.appId,
+		...(lostJobs ? { heldChecks: (sha, failed) => lostJobs.heldChecks(sha, failed) } : {}),
 	});
 	if (config.kind === "invalid") {
 		await port.reportDisabled(config.reason);
@@ -207,6 +222,19 @@ export async function handleMessage(deps: ReconcileDeps, m: QueueMessage): Promi
 			throw e;
 		}
 	}
+}
+
+function lostJobsFor(deps: ReconcileDeps, kit: Kit, m: QueueMessage): LostJobs | null {
+	if (!deps.lostJobs || deps.lostJobs.mode === "off") return null;
+	return new LostJobs({
+		...deps.lostJobs,
+		kit,
+		owner: m.owner,
+		repo: m.repo,
+		sibling: (repo) => deps.github(m.installationId, repo),
+		now: deps.now,
+		log: deps.log,
+	});
 }
 
 /**
@@ -410,6 +438,7 @@ export function createReconcileHandler(deps: ReconcileDeps) {
  * earlier one is skipped. A burst of finished checks after one push used to
  * reconcile the same queue once per check.
  *
+ * A failed run's message is about that run alone, so it is left out too.
  * Commands are never skipped and never make anything else skippable: a
  * `/queue` names one PR's base, so it cannot stand in for a look at every base.
  * Returns each skipped message's id with the id of the later one covering it.
@@ -427,7 +456,7 @@ export function supersededInBatch(records: SQSEvent["Records"]): Map<string, str
 		} catch {
 			continue;
 		}
-		if (m.command) continue;
+		if (m.command || m.run) continue;
 		const key = JSON.stringify([
 			m.installationId,
 			m.owner.toLowerCase(),

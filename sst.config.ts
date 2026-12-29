@@ -20,6 +20,8 @@
  *   GITHUB_APP_ID                numeric id of YOUR GitHub App
  *   MERGE_QUEUE_ALLOWED_OWNERS   comma-separated org/user logins to serve
  *   RESOURCE_OWNER               value of the Owner tag (optional)
+ *   LOST_JOBS_MODE               off, dry-run or live (optional; dry-run when unset, ADR-0030)
+ *   LOST_JOBS_MAX_PER_HOUR       re-runs allowed per hour, all repositories (optional; 20)
  *   MERGE_QUEUE_ROLE_BOUNDARY_ARN  permissions boundary put on EVERY IAM role this
  *                                stack creates (optional). Set it when the
  *                                deploy role may only create bounded roles.
@@ -81,6 +83,10 @@ export default $config({
 		const appId = required("GITHUB_APP_ID");
 		const allowedOwners = required("MERGE_QUEUE_ALLOWED_OWNERS");
 		const prefix = `${$app.name}-${$app.stage}`;
+		const lostJobsMode = process.env.LOST_JOBS_MODE || "dry-run";
+		if (!["off", "dry-run", "live"].includes(lostJobsMode)) {
+			throw new Error("LOST_JOBS_MODE must be off, dry-run or live");
+		}
 
 		// Registered before any resource, so it reaches the roles SST creates for
 		// each function as well as the one created below.
@@ -107,6 +113,14 @@ export default $config({
 		const table = new sst.aws.Dynamo("Queues", {
 			fields: { pk: "string", sk: "string" },
 			primaryIndex: { hashKey: "pk", rangeKey: "sk" },
+		});
+
+		// Which lost CI jobs were re-run already (src/lostjobs/ledger.ts). Apart from
+		// the queues, whose table the sweep scans; items here expire by themselves.
+		const lostJobs = new sst.aws.Dynamo("LostJobs", {
+			fields: { pk: "string", sk: "string" },
+			primaryIndex: { hashKey: "pk", rangeKey: "sk" },
+			ttl: "expiresAt",
 		});
 
 		/* -------------------------------- Queue --------------------------------- */
@@ -159,7 +173,7 @@ export default $config({
 			// memory x duration: 512 MB used most of the account's free compute.
 			memory: "256 MB",
 			// The app private key is linked here and nowhere else.
-			link: [privateKey, table, pokes],
+			link: [privateKey, table, lostJobs, pokes],
 			environment: {
 				GITHUB_APP_ID: appId,
 				MERGE_QUEUE_ALLOWED_OWNERS: allowedOwners,
@@ -168,6 +182,9 @@ export default $config({
 				MERGE_QUEUE_QUEUE_ARN: pokes.arn,
 				MERGE_QUEUE_SCHEDULER_ROLE_ARN: schedulerRole.arn,
 				MERGE_QUEUE_SCHEDULE_GROUP: wakeups.name,
+				LOST_JOBS_TABLE: lostJobs.name,
+				LOST_JOBS_MODE: lostJobsMode,
+				LOST_JOBS_MAX_PER_HOUR: process.env.LOST_JOBS_MAX_PER_HOUR || "20",
 			},
 			permissions: [
 				{

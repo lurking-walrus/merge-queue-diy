@@ -25,6 +25,7 @@ variables or `sst.Secret`s; docs and tests use placeholders such as
 | `src/store/` | DynamoDB `QueueStore`, one item per queue, version-conditional writes | implemented, tested against a mocked client |
 | `src/handlers/` | Lambda handlers: ingest (Function URL), reconcile (SQS FIFO + sweep), wake-ups via EventBridge Scheduler ([ADR-0027](./docs/adr/0027-wake-ups-and-queue-fan-out.md)) | implemented, tested |
 | `sst.config.ts`, `.github/workflows/deploy.yml` | SST v4 stack and OIDC deploy on push to `main`; skipped until `AWS_DEPLOY_ENABLED` is `true` | type-checked with `pnpm sst:check`; deployed by one operator from their own private repository, which pins a commit of this one |
+| `src/lostjobs/` | Re-runs a CI job once when its machine went away ([ADR-0030](./docs/adr/0030-rerun-lost-jobs.md)); `dry-run` unless `LOST_JOBS_MODE` is `live` | implemented, tested |
 | `src/cli/` | `pnpm queue:plan <owner>/<repo> <base>`: read-only dry run, `decide()` once, prints actions, executes none (non-GET requests are refused in the client) | implemented, tested; run live read-only |
 | `docs/setup/` | What a human does to go live: App registration, AWS/OIDC, secrets, per-repo config, ruleset | written |
 

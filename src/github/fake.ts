@@ -133,6 +133,8 @@ export class FakeGitHub {
 		[];
 	private readonly workflowRuns: WorkflowRun[] = [];
 	private readonly pendingCi = new Set<string>();
+	/** Commits whose CI was lost with its machine and is due a re-run. */
+	readonly awaitingRerun = new Set<string>();
 	private reviewRules: ReviewRequirements = { ...NO_REVIEW_REQUIREMENTS };
 	private strict = false;
 	private ids = 0;
@@ -228,6 +230,31 @@ export class FakeGitHub {
 			started_at: iso(this.now),
 			completed_at: conclusion === null ? null : iso(this.now),
 		});
+	}
+
+	/** The machine running a batch's CI goes away: its checks fail, a re-run is due. */
+	loseBatchCi(): void {
+		for (const { sha, kind } of this.ciRuns) {
+			if (kind !== "batch" || !this.pendingCi.delete(sha)) continue;
+			for (const run of this.checkRuns) {
+				if (run.head_sha !== sha || run.status === "completed") continue;
+				run.status = "completed";
+				run.conclusion = "failure";
+				run.completed_at = iso(this.now);
+			}
+			this.awaitingRerun.add(sha);
+		}
+	}
+
+	/** The re-run starts: a new check run for each lost one, as GitHub does. */
+	rerunLostCi(): void {
+		for (const sha of this.awaitingRerun) {
+			const lost = this.checkRuns.filter((r) => r.head_sha === sha && r.conclusion === "failure");
+			this.now += 1;
+			for (const { name } of lost) this.addCheckRun(sha, name, null);
+			this.pendingCi.add(sha);
+		}
+		this.awaitingRerun.clear();
 	}
 
 	finishCi(): number {

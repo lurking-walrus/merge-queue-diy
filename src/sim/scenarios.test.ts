@@ -35,6 +35,8 @@ interface World {
 	resolveConversations(number: number): void;
 	approve(number: number, reviewer: string): void;
 	finishCi(): number;
+	loseBatchCi(): void;
+	rerunLostCi(): void;
 	mainTree(): Tree;
 	pullState(number: number): "open" | "merged" | "closed";
 	branchNames(): string[];
@@ -131,12 +133,45 @@ describe.each(worlds)("merge queue, end to end against $name", ({ make }) => {
 		expect(sim.pullState(pr)).toBe("merged");
 	});
 
+	it("keeps a batch whose CI machine went away, and lands it once the re-run passes", async () => {
+		const { sim, port, store, cfg } = setup(config({ pr_checks: [] }));
+		const a = sim.openPull({ "a.txt": "a" });
+		const b = sim.openPull({ "b.txt": "b" });
+		await reconcile(port, store, cfg, sim.now);
+
+		sim.loseBatchCi();
+		await reconcile(port, store, cfg, sim.now);
+		sim.rerunLostCi();
+		await reconcile(port, store, cfg, sim.now);
+		expect(store.state.batch?.status).toBe("testing");
+		expect(sim.comments).toEqual([]);
+		expect(sim.cancelled).toEqual([]);
+
+		await drive(sim, port, store, cfg);
+		expect([sim.pullState(a), sim.pullState(b)]).toEqual(["merged", "merged"]);
+		expect(sim.batchRuns()).toBe(1);
+	});
+
+	it("ejects a pull request whose re-run fails on its own merits", async () => {
+		const { sim, port, store, cfg } = setup(config({ pr_checks: [] }), () => ({ ci: "failure" }));
+		const pr = sim.openPull({ "a.txt": "a" });
+		await reconcile(port, store, cfg, sim.now);
+		sim.loseBatchCi();
+		await reconcile(port, store, cfg, sim.now);
+		expect(sim.comments).toEqual([]);
+
+		sim.rerunLostCi();
+		await drive(sim, port, store, cfg);
+		expect(sim.comments.map((c) => [c.number, c.payload.reason])).toEqual([[pr, "checks_failed"]]);
+	});
+
 	/** The port's methods as own properties, so that one can be replaced. */
 	function bound(port: GitHubPort): GitHubPort {
 		return {
 			baseBranch: port.baseBranch,
 			readQueue: (c) => port.readQueue(c),
 			readChecks: (sha, names) => port.readChecks(sha, names),
+			readBatchChecks: (sha, names) => port.readBatchChecks(sha, names),
 			build: (a) => port.build(a),
 			land: (a) => port.land(a),
 			deleteBranch: (b) => port.deleteBranch(b),

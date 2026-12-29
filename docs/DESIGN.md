@@ -234,6 +234,12 @@ single fast-forward of `main` to the tested SHA — atomic, one push event, and
 GitHub marks every PR *Merged* because its head is now an ancestor. Strictly
 stronger, but it puts merge commits on `main`. Offered per repo.
 
+### A batch whose machine went away
+
+A check that failed only because its runner disappeared says nothing about the
+pull requests. While its automatic re-run is due or starting, the batch keeps
+testing instead of being split or ejected ([ADR-0030](./adr/0030-rerun-lost-jobs.md)).
+
 ## 7. Gating without `strict`
 
 The ruleset on `main` changes from "these N CI checks, strict" to **one**

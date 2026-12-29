@@ -16,6 +16,7 @@ import { CONFIG_PATH } from "../github/config";
 import { FAKE_APP_ID, FAKE_OWNER, FAKE_REPO, FakeGitHub } from "../github/fake";
 import { currentRepositoryName, QueueOctokit } from "../github/octokit";
 import { API, interceptGitHub } from "../github/testing";
+import type { Ledger } from "../lostjobs/ledger";
 import { DynamoQueueTable } from "../store/dynamo";
 import { memoryDynamo } from "../store/testing";
 import { atExpression, SchedulerWaker, SqsOutbox, scheduleName } from "./aws";
@@ -699,6 +700,71 @@ const failedIds = async (deps: ReconcileDeps, records: SQSEvent["Records"]) =>
 	(await createReconcileHandler(deps)({ Records: records })).batchItemFailures.map(
 		(f) => f.itemIdentifier,
 	);
+
+describe("a failed run", () => {
+	const m: QueueMessage = {
+		installationId: 42,
+		owner: FAKE_OWNER,
+		repo: FAKE_REPO,
+		base: null,
+		run: { id: 500, attempt: 1 },
+		id: "run:500:1",
+	};
+
+	it("is looked at whether or not the repository has a queue, and reaches no queue", async () => {
+		const w = reconcileWorld(null);
+		const run = vi.fn(() =>
+			HttpResponse.json({ run_attempt: 1, status: "completed", conclusion: "success" }),
+		);
+		github.server.use(http.get(`${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/actions/runs/500`, run));
+		const lostJobs = { mode: "dry-run" as const, maxPerHour: 1, ledger: {} as Ledger };
+
+		const outcome = { kind: "run-checked", lostJobs: { lost: 0, rerun: 0 } };
+		expect(await handleMessage({ ...w.deps, lostJobs }, m)).toEqual(outcome);
+		expect(run).toHaveBeenCalledTimes(1);
+		expect(w.sent).toEqual([]);
+		expect(await handleMessage(w.deps, m)).toEqual(outcome);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it("has its own message group, and is never taken for a poke", () => {
+		const poke = { ...m, run: undefined, id: "webhook:1" };
+		expect(messageGroupId(m)).not.toBe(messageGroupId(poke));
+		const records = [m, poke, { ...m, run: { id: 501, attempt: 1 } }, poke].map((body, i) => ({
+			messageId: String(i),
+			body: JSON.stringify(body),
+		})) as SQSEvent["Records"];
+		expect([...supersededInBatch(records)]).toEqual([["1", "3"]]);
+	});
+
+	it("is enqueued once per attempt, however often GitHub delivers it", async () => {
+		const sent: QueueMessage[] = [];
+		const handle = createIngestHandler({
+			env: { webhookSecret: SECRET, allowedOwners: [FAKE_OWNER], queueUrl: "https://q.test" },
+			outbox: { send: async (x) => void sent.push(x) },
+		});
+		const body = JSON.stringify({
+			action: "completed",
+			installation: { id: 42 },
+			repository: { name: FAKE_REPO, owner: { login: FAKE_OWNER } },
+			workflow_run: { id: 500, run_attempt: 1, conclusion: "failure" },
+		});
+		for (const delivery of ["d1", "d2"]) {
+			await handle(
+				urlEvent({
+					body,
+					headers: {
+						"x-hub-signature-256": sign(body),
+						"x-github-event": "workflow_run",
+						"x-github-delivery": delivery,
+					},
+				}),
+			);
+		}
+		expect(sent).toEqual([m, m]);
+		expect(new Set(sent.map(deduplicationId)).size).toBe(1);
+	});
+});
 
 describe("a failing message in a batch", () => {
 	/** `poisoned` can never get a token; every other repository works. */
