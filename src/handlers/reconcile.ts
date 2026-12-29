@@ -29,7 +29,14 @@ import { type QueueStore, SendRefused } from "../ports";
 import { reconcile } from "../reconcile";
 import { type QueueKey, type StoredQueue, VersionConflict } from "../store/dynamo";
 import { errorDetail, reconcileLogLine } from "./log";
-import type { Outbox, QueueMessage, Waker } from "./messages";
+import {
+	DEFER_SECONDS,
+	MAX_DEFERRALS,
+	MAX_RECEIVES,
+	type Outbox,
+	type QueueMessage,
+	type Waker,
+} from "./messages";
 
 /** A version conflict means a concurrent attempt; re-running a couple of times settles it. */
 const MAX_ATTEMPTS = 3;
@@ -411,7 +418,8 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 			// Unknown group: treated as one group, the cautious reading.
 			const group = record.attributes?.MessageGroupId ?? "";
 			if (failedGroups.has(group)) {
-				failed.add(record.messageId);
+				// Not processed, but the receive counts against it all the same.
+				if (!(await deferred(deps, record))) failed.add(record.messageId);
 				continue;
 			}
 			if (superseded.has(record.messageId)) continue;
@@ -444,8 +452,8 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 					receiveCount: Number(record.attributes?.ApproximateReceiveCount) || undefined,
 					durationMs: Math.round(performance.now() - started),
 				});
-				failed.add(record.messageId);
 				failedGroups.add(group);
+				if (!(await deferred(deps, record))) failed.add(record.messageId);
 			}
 		}
 		// A skipped message is done only if the one standing in for it is.
@@ -459,6 +467,33 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 			})),
 		};
 	};
+}
+
+/**
+ * On its last receive, schedules a message that the sweep cannot recreate to
+ * come again later, so that an outage does not lose it: a `/dequeue`, or a
+ * failed run. `/queue` and unfreeze are left out, because one arriving late
+ * could overrule a newer `/dequeue`. True when the message is taken care of.
+ */
+async function deferred(deps: ReconcileDeps, record: SQSEvent["Records"][number]) {
+	if (Number(record.attributes?.ApproximateReceiveCount) < MAX_RECEIVES) return false;
+	let m: QueueMessage;
+	try {
+		m = JSON.parse(record.body) as QueueMessage;
+	} catch {
+		return false;
+	}
+	const deferrals = (m.deferrals ?? 0) + 1;
+	if (!(m.run || m.command?.kind === "dequeue") || deferrals > MAX_DEFERRALS) return false;
+	const about = { repo: `${m.owner}/${m.repo}`, id: m.id, deferrals };
+	try {
+		await deps.waker.wakeAt({ ...m, deferrals }, deps.now() + DEFER_SECONDS);
+	} catch (e) {
+		deps.log({ level: "error", msg: "could not defer", ...about, detail: errorDetail(e) });
+		return false;
+	}
+	deps.log({ level: "warn", msg: "deferred instead of dead-lettering", ...about });
+	return true;
 }
 
 /**
