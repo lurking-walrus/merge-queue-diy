@@ -92,6 +92,37 @@ const MEMBER_TRAILER = "Merge-Queue-Member:";
 
 type CheckState = "pending" | "success" | "failure";
 
+/**
+ * How many PRs are read at once. A reconcile is billed for the time it waits on
+ * GitHub, and each PR takes four reads, so reading them one after another was
+ * most of that wait. Kept low: GitHub's secondary rate limits punish bursts.
+ */
+export const PR_READ_CONCURRENCY = 3;
+
+/** `fn` over `items`, at most `limit` at a time, results in the order of `items`. */
+async function mapLimit<T, R>(
+	items: T[],
+	limit: number,
+	fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+	const out = new Array<R>(items.length);
+	let next = 0;
+	let failed = false;
+	const worker = async () => {
+		while (!failed && next < items.length) {
+			const i = next++;
+			try {
+				out[i] = await fn(items[i] as T);
+			} catch (e) {
+				failed = true;
+				throw e;
+			}
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+	return out;
+}
+
 const PASSING_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 
 function checkRunState(status: string, conclusion: string | null | undefined): CheckState {
@@ -218,15 +249,14 @@ export class RestGitHub implements GitHubPort {
 			base: this.baseBranch,
 			per_page: 100,
 		});
-		const pulls: PullState[] = [];
-		for (const p of open) {
+		const pulls = await mapLimit(open, PR_READ_CONCURRENCY, async (p): Promise<PullState> => {
 			// A deleted fork leaves `head.repo` null; that is still not this repository.
 			const fromFork = p.head.repo?.full_name !== p.base.repo.full_name;
 			const draft = p.draft ?? false;
 			const labels = p.labels.map((l) => l.name);
 			if (fromFork || draft) {
 				// Never queued, so do not spend API calls on them.
-				pulls.push({
+				return {
 					number: p.number,
 					headSha: p.head.sha,
 					headUpdatedAt: epochSeconds(p.updated_at),
@@ -236,26 +266,29 @@ export class RestGitHub implements GitHubPort {
 					checks: { state: "pending", failed: [] },
 					upToDate: false,
 					reviews: reviewsOf(p.number),
-				});
-				continue;
+				};
 			}
-			const { data: cmp } = await this.kit.rest.repos.compareCommitsWithBasehead({
-				...this.at,
-				basehead: `${baseSha}...${p.head.sha}`,
-				per_page: 1,
-			});
-			pulls.push({
+			const [{ data: cmp }, commit, checks] = await Promise.all([
+				this.kit.rest.repos.compareCommitsWithBasehead({
+					...this.at,
+					basehead: `${baseSha}...${p.head.sha}`,
+					per_page: 1,
+				}),
+				this.commit(p.head.sha),
+				this.readChecks(p.head.sha, config.prChecks),
+			]);
+			return {
 				number: p.number,
 				headSha: p.head.sha,
-				headUpdatedAt: (await this.commit(p.head.sha)).date,
+				headUpdatedAt: commit.date,
 				draft,
 				fromFork,
 				labels,
-				checks: await this.readChecks(p.head.sha, config.prChecks),
+				checks,
 				upToDate: cmp.behind_by === 0,
 				reviews: reviewsOf(p.number),
-			});
-		}
+			};
+		});
 		return { baseSha, pulls, reviewRequirements, strictChecks: rules.strict };
 	}
 
@@ -340,12 +373,19 @@ export class RestGitHub implements GitHubPort {
 				latest.set(name, { at, id, state });
 			}
 		};
-		const runs = await this.kit.paginate(this.kit.rest.checks.listForRef, {
-			...this.at,
-			ref: sha,
-			filter: "all",
-			per_page: 100,
-		});
+		const [runs, statuses] = await Promise.all([
+			this.kit.paginate(this.kit.rest.checks.listForRef, {
+				...this.at,
+				ref: sha,
+				filter: "all",
+				per_page: 100,
+			}),
+			this.kit.paginate(this.kit.rest.repos.listCommitStatusesForRef, {
+				...this.at,
+				ref: sha,
+				per_page: 100,
+			}),
+		]);
 		const pendingRuns = new Set(runs.filter((r) => r.status !== "completed").map((r) => r.name));
 		for (const r of runs) {
 			// A skipped sibling must not make an active required check look green.
@@ -353,11 +393,6 @@ export class RestGitHub implements GitHubPort {
 			const at = epochSeconds(r.completed_at ?? r.started_at);
 			offer(r.name, at, r.id, checkRunState(r.status, r.conclusion));
 		}
-		const statuses = await this.kit.paginate(this.kit.rest.repos.listCommitStatusesForRef, {
-			...this.at,
-			ref: sha,
-			per_page: 100,
-		});
 		for (const s of statuses) {
 			offer(s.context, epochSeconds(s.updated_at ?? s.created_at), s.id, statusState(s.state));
 		}
