@@ -27,6 +27,7 @@ interface World {
 		o?: { draft?: boolean; fromFork?: boolean; labels?: string[] },
 	): number;
 	pushToPull(number: number, changes: Changes): void;
+	setLabels(number: number, labels: string[]): void;
 	pushToBase(changes: Changes): void;
 	closePull(number: number): void;
 	requireReviews(r: Partial<ReviewRequirements>): void;
@@ -609,6 +610,30 @@ describe.each(worlds)("merge queue, end to end against $name", ({ make }) => {
 		expect(sim.pullState(b)).toBe("merged");
 		expect(sim.mainTree()).toMatchObject({ "a.txt": "a", "b.txt": "b" });
 		expect(store.state.frozen).toBeNull();
+	});
+
+	it("lands a PR labelled high while waiting in the next batch, on its own", async () => {
+		const { sim, port, store, cfg } = setup(config({ batch_size: 2, pr_checks: [] }));
+		const first = [sim.openPull({ "a.txt": "a" }), sim.openPull({ "b.txt": "b" })];
+		await reconcile(port, store, cfg, sim.now);
+		const normal = sim.openPull({ "c.txt": "c" });
+		const fix = sim.openPull({ "d.txt": "d" });
+		await reconcile(port, store, cfg, sim.now);
+		expect(sim.queueCheck(fix)).toBe("queued (#2 of 2)");
+
+		sim.setLabels(fix, ["queue:jump"]);
+		await reconcile(port, store, cfg, sim.now);
+		expect(sim.queueCheck(fix)).toBe("queued (#1 of 2, high priority)");
+		// The batch already under test is left to finish.
+		expect(sim.cancelled).toEqual([]);
+
+		sim.finishCi();
+		await reconcile(port, store, cfg, sim.now);
+		expect(first.map((n) => sim.pullState(n))).toEqual(["merged", "merged"]);
+		expect(store.state.batch?.members.map((m) => m.number)).toEqual([fix]);
+
+		await drive(sim, port, store, cfg);
+		expect([sim.pullState(fix), sim.pullState(normal)]).toEqual(["merged", "merged"]);
 	});
 
 	it("waits for the settle period before batching a freshly pushed PR", async () => {

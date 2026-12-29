@@ -168,6 +168,10 @@ export class FakeGitHub {
 		return number;
 	}
 
+	setLabels(number: number, labels: string[]): void {
+		this.pull(number).labels = labels;
+	}
+
 	pushToPull(number: number, changes: Changes): void {
 		const p = this.pull(number);
 		p.headSha = this.commit(apply(this.tree(p.headSha), changes), [p.headSha], `pr ${number}`);

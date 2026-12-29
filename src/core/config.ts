@@ -27,6 +27,7 @@ const fileSchema = z
 			.default("mq"),
 		queue_label: z.string().min(1).default("queue"),
 		jump_label: z.string().min(1).default("queue:jump"),
+		low_label: z.string().min(1).default("queue:low"),
 		// `auto`: hold a PR back until it meets the review requirements the base
 		// branch's rules set (resolved conversations, required approvals), since
 		// GitHub would refuse to merge it. `none`: ignore them.
@@ -47,7 +48,10 @@ export interface RepoConfig {
 	onFailure: "bisect" | "serial";
 	branchPrefix: string;
 	queueLabel: string;
+	/** Marks a PR high priority. */
 	jumpLabel: string;
+	/** Marks a PR low priority. */
+	lowLabel: string;
 	reviewRequirements: "auto" | "none";
 }
 
@@ -72,6 +76,7 @@ export function parseRepoConfig(input: unknown): RepoConfig {
 		branchPrefix: f.branch_prefix,
 		queueLabel: f.queue_label,
 		jumpLabel: f.jump_label,
+		lowLabel: f.low_label,
 		reviewRequirements: f.review_requirements,
 	};
 }

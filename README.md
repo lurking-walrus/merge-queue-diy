@@ -48,6 +48,32 @@ What a repository needs for the queue to work. Each is checked or explained in
 | **Same-repository PRs.** | Fork PRs are never queued: a batch branch runs CI with the repository's secrets. | Fork PRs stay unqueued. |
 | Optional: the ruleset requires the single check **`merge-queue`** (pinned to this app) instead of the CI checks. | Stops hand merges from going around the queue. Needs rulesets (a paid plan for private repositories). | Without it, the queue is the gate by convention; a hand merge is treated like any other move of `main`. |
 
+## Priority
+
+Label a pull request to move it in the line. Labels need triage access or
+higher, and each change shows in the PR's timeline.
+
+```bash
+gh pr edit <number> --add-label "queue:jump"   # high
+gh pr edit <number> --add-label "queue:low"    # low
+```
+
+| Level | Label | When it goes |
+| --- | --- | --- |
+| High | `queue:jump` | In the next batch. Use it for fixes that unblock others. |
+| Normal | none | In order of arrival. |
+| Low | `queue:low` | When nothing else waits. After 4 hours in the queue it counts as normal. |
+
+- The labels must exist in the repository (`gh label create "queue:jump"`);
+  `jump_label` and `low_label` in the config rename them.
+- With both labels, high wins. A change applies at once and reruns no CI.
+- A batch holds one level, so an unrelated failure does not delay a high PR.
+- High changes only the order. The PR still needs its own green checks and a
+  green batch on the latest base branch, and a freeze or pause still holds it.
+- A batch already under test is left to finish. To stop it for something more
+  urgent, comment `/dequeue` on one of its PRs, then `/queue` once the new
+  batch has started.
+
 ## Shape
 
 - TypeScript on AWS Lambda, SQS FIFO for per-repo serialization, DynamoDB for

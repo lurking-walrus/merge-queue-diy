@@ -68,6 +68,14 @@ function landAction(cfg: RepoConfig, b: Batch): Action {
 
 const STALLED_BATCH_SECONDS = 30 * 60;
 
+/** A low-priority PR queued this long counts as normal, so it cannot wait for ever. */
+const LOW_AGES_SECONDS = 4 * 60 * 60;
+
+/** Priority levels; the lower one goes first. */
+const HIGH = 0;
+const NORMAL = 1;
+const LOW = 2;
+
 export function decide(snap: Snapshot): Step {
 	const { config: cfg, now } = snap;
 	const st = structuredClone(snap.state);
@@ -134,8 +142,18 @@ export function decide(snap: Snapshot): Step {
 		st.entries.push({ number: p.number, headSha: p.headSha, enqueuedAt: now });
 		queued.add(p.number);
 	}
-	const jumps = (e: Entry) => pulls.get(e.number)?.labels.includes(cfg.jumpLabel) ?? false;
-	st.entries = [...st.entries.filter(jumps), ...st.entries.filter((e) => !jumps(e))];
+	// Read from the labels on every pass, so a change applies to a PR already
+	// waiting. With both labels, high wins.
+	const level = (e: Entry) => {
+		const labels = pulls.get(e.number)?.labels ?? [];
+		if (labels.includes(cfg.jumpLabel)) return HIGH;
+		const aged = now - e.enqueuedAt >= LOW_AGES_SECONDS;
+		return labels.includes(cfg.lowLabel) && !aged ? LOW : NORMAL;
+	};
+	// By arrival within a level, so removing a label puts a PR back where it was.
+	st.entries.sort(
+		(a, b) => level(a) - level(b) || a.enqueuedAt - b.enqueuedAt || a.number - b.number,
+	);
 
 	const abandon = (b: Batch) => {
 		if (b.sha) actions.push({ type: "cancelRuns", sha: b.sha });
@@ -198,8 +216,11 @@ export function decide(snap: Snapshot): Step {
 		const settledAt = (e: Entry) => (pulls.get(e.number)?.headUpdatedAt ?? now) + cfg.settleSeconds;
 		let group: Entry[] = [];
 
-		// A failed batch's halves go first, in order, before anything new.
+		// A failed batch's halves go first, in order, before anything new. Only a
+		// high-priority PR goes ahead of a half that holds none.
+		const high = st.entries.filter((e) => level(e) === HIGH).map((e) => e.number);
 		while (group.length === 0 && st.pending.length > 0) {
+			if (high.length > 0 && !st.pending[0]?.some((n) => high.includes(n))) break;
 			const numbers = st.pending.shift() ?? [];
 			group = st.entries.filter((e) => numbers.includes(e.number));
 		}
@@ -207,9 +228,16 @@ export function decide(snap: Snapshot): Step {
 		if (group.length === 0) {
 			const unsettled = st.entries.filter((e) => settledAt(e) > now);
 			for (const e of unsettled) wakeIn(settledAt(e) - now);
-			group = st.entries.filter((e) => settledAt(e) <= now).slice(0, cfg.batchSize);
+			// A batch holds one level, the best one queued: nothing lower shares its
+			// risk of failing, or starts while it is still settling.
+			const first = st.entries[0];
+			const top = first ? level(first) : NORMAL;
+			group = st.entries
+				.filter((e) => level(e) === top && settledAt(e) <= now)
+				.slice(0, cfg.batchSize);
 
-			if (group.length > 0 && group.length < cfg.batchSize) {
+			// A high-priority batch does not wait to fill up.
+			if (top !== HIGH && group.length > 0 && group.length < cfg.batchSize) {
 				// Only wait for a fuller batch if something could actually join it.
 				const incoming =
 					unsettled.length > 0 ||
@@ -296,9 +324,12 @@ export function decide(snap: Snapshot): Step {
 							...(stalledBatch ? { stalledBatch } : {}),
 						};
 		} else if (position >= 0) {
+			const entry = waitingLine[position];
+			const priority = entry ? level(entry) : NORMAL;
+			const note = priority === HIGH ? ", high priority" : priority === LOW ? ", low priority" : "";
 			report = {
 				state: "queued",
-				summary: `${prefix}queued (#${position + 1} of ${waitingLine.length})`,
+				summary: `${prefix}queued (#${position + 1} of ${waitingLine.length}${note})`,
 			};
 		} else if (isEjected(p.number)) {
 			report = { state: "ejected", summary: `ejected: ${st.ejected[String(p.number)]?.reason}` };
