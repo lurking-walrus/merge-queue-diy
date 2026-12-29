@@ -3,7 +3,7 @@ import { HttpResponse, http } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { parseRepoConfig } from "../core/config";
 import type { Action } from "../core/types";
-import { renderEjection } from "./adapter";
+import { PR_READ_CONCURRENCY, renderEjection } from "./adapter";
 import { CONFIG_PATH, loadRepoConfig, parseConfigText } from "./config";
 import { FAKE_OWNER, FAKE_REPO, FakeGitHub } from "./fake";
 import {
@@ -677,5 +677,36 @@ describe("repository config", () => {
 		expect(runs).toHaveLength(1);
 		expect(runs[0]).toMatchObject({ status: "completed", conclusion: "neutral" });
 		expect(runs[0]?.output.title).toContain("merge queue disabled");
+	});
+});
+
+describe("reading a queue", () => {
+	it("reads several PRs at once, a bounded number, and keeps their order", async () => {
+		const { fake, gh } = world();
+		const numbers = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => fake.openPull({ [`f${i}`]: "x" }));
+		// How many PRs have a read in flight, by the PR's head commit.
+		const inFlight = new Map<string, number>();
+		let peak = 0;
+		const handle = fake.handle.bind(fake);
+		fake.handle = async (req) => {
+			const head = numbers
+				.map((n) => fake.headOf(n))
+				.find((sha) => decodeURIComponent(req.url).includes(sha));
+			if (!head) return handle(req);
+			inFlight.set(head, (inFlight.get(head) ?? 0) + 1);
+			peak = Math.max(peak, [...inFlight.values()].filter((v) => v > 0).length);
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				return await handle(req);
+			} finally {
+				inFlight.set(head, (inFlight.get(head) ?? 1) - 1);
+			}
+		};
+
+		const read = await gh.readQueue(cfg);
+
+		expect(peak).toBe(PR_READ_CONCURRENCY);
+		expect(read.pulls.map((p) => p.number).sort((a, b) => a - b)).toEqual(numbers);
+		expect(read.pulls.map((p) => p.headSha)).toEqual(read.pulls.map((p) => fake.headOf(p.number)));
 	});
 });
