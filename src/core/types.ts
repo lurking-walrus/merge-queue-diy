@@ -114,6 +114,10 @@ export interface QueueState {
 	reported: Record<string, string>;
 	/** Set when landed and tested trees differ. Nothing moves until a human clears it. */
 	frozen: string | null;
+	/** Since when `frozen` has had this reason, so an older unfreeze cannot clear it. */
+	frozenSince?: { reason: string; at: number };
+	/** Per PR number, when the last applied `/queue` or `/dequeue` was written. */
+	commandedAt?: Record<string, number>;
 	/**
 	 * Branch deletions, run cancellations and the freeze issue still to be done.
 	 * The shell removes each one once GitHub takes it. Absent when there are none.
@@ -267,4 +271,7 @@ export interface Step {
 	wakeAfterSeconds: number | null;
 }
 
-export type Command = { kind: "queue" | "dequeue"; number: number } | { kind: "unfreeze" };
+export type Command = ({ kind: "queue" | "dequeue"; number: number } | { kind: "unfreeze" }) & {
+	/** When the comment was written, epoch seconds. Absent: not known. */
+	at?: number;
+};

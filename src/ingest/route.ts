@@ -40,7 +40,11 @@ const pushEvent = z.object({ ref: z.string(), deleted: z.boolean().optional() })
 const commentEvent = z.object({
 	action: z.literal("created"),
 	issue: z.object({ number: z.number(), pull_request: z.object({}).loose() }),
-	comment: z.object({ body: z.string(), author_association: z.string() }),
+	comment: z.object({
+		body: z.string(),
+		author_association: z.string(),
+		created_at: z.string().optional(),
+	}),
 });
 
 /** Only people with write-level standing in the repository may steer the queue. */
@@ -138,7 +142,10 @@ export function routeEvent(event: string, payload: unknown, allowedOwners: strin
 		const p = commentEvent.safeParse(payload);
 		if (!p.success || !MAY_COMMAND.has(p.data.comment.author_association)) return null;
 		const command = parseCommand(p.data.comment.body, p.data.issue.number);
-		return command ? { ...poke, base: null, command } : null;
+		if (!command) return null;
+		const written = Date.parse(p.data.comment.created_at ?? "");
+		if (!Number.isNaN(written)) command.at = Math.floor(written / 1000);
+		return { ...poke, base: null, command };
 	}
 	return null;
 }

@@ -491,12 +491,32 @@ export function applyLandResult(state: QueueState, res: LandResult): Step {
 	return { state: st, actions, wakeAfterSeconds: null };
 }
 
-/** Apply a `/queue`, `/dequeue` or `/queue unfreeze` comment. */
+/** Longer than a message can live: 14 days in the dead-letter queue. */
+const COMMAND_MEMORY_SECONDS = 15 * 24 * 60 * 60;
+
+/**
+ * Apply a `/queue`, `/dequeue` or `/queue unfreeze` comment. A command can
+ * arrive late, so one written before what it would undo changes nothing.
+ */
 export function applyCommand(state: QueueState, cmd: Command): QueueState {
 	const st = structuredClone(state);
 	if (cmd.kind === "unfreeze") {
+		const since = st.frozenSince;
+		if (cmd.at !== undefined && since?.reason === st.frozen && cmd.at <= since.at) return st;
 		st.frozen = null;
+		delete st.frozenSince;
 		return st;
+	}
+	if (cmd.at !== undefined) {
+		const key = String(cmd.number);
+		const last = st.commandedAt?.[key];
+		// Times are whole seconds: on a tie the safe one, /dequeue, wins.
+		if (last !== undefined && (cmd.at < last || (cmd.at === last && cmd.kind === "queue"))) {
+			return st;
+		}
+		const since = cmd.at - COMMAND_MEMORY_SECONDS;
+		const recent = Object.entries(st.commandedAt ?? {}).filter(([, at]) => at > since);
+		st.commandedAt = { ...Object.fromEntries(recent), [key]: cmd.at };
 	}
 	const without = (xs: number[]) => xs.filter((n) => n !== cmd.number);
 	if (cmd.kind === "queue") {

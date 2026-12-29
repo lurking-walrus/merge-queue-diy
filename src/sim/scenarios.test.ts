@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parseRepoConfig, type RepoConfig } from "../core/config";
-import { strictSummary } from "../core/decide";
+import { applyCommand, strictSummary } from "../core/decide";
 import type { Action, ReviewRequirements } from "../core/types";
 import { FakeGitHub } from "../github/fake";
 import { adapterFor, interceptGitHub } from "../github/testing";
@@ -249,6 +249,27 @@ describe.each(worlds)("merge queue, end to end against $name", ({ make }) => {
 		await reconcile(flaky, store, cfg, sim.now);
 		await reconcile(flaky, store, cfg, sim.now);
 		expect(sim.issues).toHaveLength(1);
+	});
+
+	it("keeps a freeze against an unfreeze written before it", async () => {
+		const { sim, port, store, cfg } = setup(config());
+		sim.openPull({ "a.txt": "a" });
+		sim.openPull({ "b.txt": "b" });
+		sim.finishCi();
+		const flaky: GitHubPort = {
+			...bound(port),
+			land: async (a) => ({ ...(await port.land(a)), treeMatches: false }),
+		};
+		await reconcile(flaky, store, cfg, sim.now);
+		sim.finishCi();
+		await reconcile(flaky, store, cfg, sim.now);
+		const frozen = store.state.frozen;
+		expect(frozen).not.toBeNull();
+
+		const early = applyCommand(store.state, { kind: "unfreeze", at: sim.now - 60 });
+		expect(early.frozen).toBe(frozen);
+		const after = applyCommand(store.state, { kind: "unfreeze", at: sim.now + 60 });
+		expect(after.frozen).toBeNull();
 	});
 
 	/** The same port, with the first send matched by `fails` refused. */

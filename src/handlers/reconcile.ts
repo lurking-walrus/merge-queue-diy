@@ -484,9 +484,10 @@ export function createReconcileHandler(deps: ReconcileDeps) {
 
 /**
  * On its last receive, schedules a message that the sweep cannot recreate to
- * come again later, so that an outage does not lose it: a `/dequeue`, or a
- * failed run. `/queue` and unfreeze are left out, because one arriving late
- * could overrule a newer `/dequeue`. True when the message is taken care of.
+ * come again later, so that an outage does not lose it: a command, or a failed
+ * run. A `/queue` or unfreeze that does not say when it was written is left
+ * out, because arriving late it could overrule something newer. True when the
+ * message is taken care of.
  */
 async function deferred(deps: ReconcileDeps, record: SQSEvent["Records"][number]) {
 	if (Number(record.attributes?.ApproximateReceiveCount) < MAX_RECEIVES) return false;
@@ -497,7 +498,9 @@ async function deferred(deps: ReconcileDeps, record: SQSEvent["Records"][number]
 		return false;
 	}
 	const deferrals = (m.deferrals ?? 0) + 1;
-	if (!(m.run || m.command?.kind === "dequeue") || deferrals > MAX_DEFERRALS) return false;
+	const c = m.command;
+	const replayable = m.run || (c && (c.kind === "dequeue" || c.at !== undefined));
+	if (!replayable || deferrals > MAX_DEFERRALS) return false;
 	const about = { repo: `${m.owner}/${m.repo}`, id: m.id, deferrals };
 	try {
 		await deps.waker.wakeAt({ ...m, deferrals }, deps.now() + DEFER_SECONDS);

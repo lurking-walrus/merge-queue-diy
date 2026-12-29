@@ -1038,6 +1038,34 @@ describe("a message about to be dead-lettered that no sweep can recreate", () =>
 		expect(w.wakes.map((x) => x.m.id)).toEqual(["webhook:behind"]);
 	});
 
+	it.each([
+		["a /queue", { command: { kind: "queue", number: 1, at: 100 } }],
+		["an unfreeze", { command: { kind: "unfreeze", at: 100 }, base: null }],
+	] as [string, Partial<QueueMessage>][])("delivers %s again later", async (_, o) => {
+		const w = reconcileWorld();
+		const deps = { ...w.deps, github: async () => Promise.reject(refusal(502)) };
+		expect(await failedIds(deps, [nth(5, w.poke(o))])).toEqual([]);
+		expect(w.wakes.map((x) => x.m.command)).toEqual([o.command]);
+	});
+
+	it.each([
+		["queue", "dequeue"],
+		["dequeue", "queue"],
+	] as const)("does not let a late /%s overrule a newer /%s", async (late, newer) => {
+		const w = reconcileWorld();
+		const pr = w.fake.openPull({ "a.txt": "a" });
+		const command = (kind: "queue" | "dequeue", at: number) =>
+			w.poke({ command: { kind, number: pr, at }, id: `webhook:${kind}` });
+
+		await handleMessage(w.deps, command(newer, 200));
+		await handleMessage(w.deps, command(late, 100));
+
+		const state = await w.table
+			.queue({ owner: FAKE_OWNER, repo: FAKE_REPO, base: "main" }, 42)
+			.load();
+		expect(state.held).toEqual(newer === "dequeue" ? [pr] : []);
+	});
+
 	it("delivers a failed run's message again later", async () => {
 		const w = reconcileWorld();
 		const deps = { ...w.deps, github: async () => Promise.reject(refusal(502)) };
@@ -1048,8 +1076,8 @@ describe("a message about to be dead-lettered that no sweep can recreate", () =>
 
 	it.each([
 		["a poke the sweep repeats", {}],
-		["a /queue, which could overrule a later /dequeue", { command: { kind: "queue", number: 1 } }],
-		["an unfreeze", { command: { kind: "unfreeze" }, base: null }],
+		["a /queue of unknown age", { command: { kind: "queue", number: 1 } }],
+		["an unfreeze of unknown age", { command: { kind: "unfreeze" }, base: null }],
 	] as [string, Partial<QueueMessage>][])("does not defer %s", async (_, o) => {
 		const w = reconcileWorld();
 		const deps = { ...w.deps, github: async () => Promise.reject(refusal(502)) };
