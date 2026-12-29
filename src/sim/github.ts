@@ -148,6 +148,10 @@ export class SimGitHub implements GitHubPort {
 		this.startCi(p.headSha, "pr");
 	}
 
+	setLabels(number: number, labels: string[]): void {
+		this.pull(number).labels = labels;
+	}
+
 	/** A direct push to the base branch, bypassing the queue. */
 	pushToBase(changes: Changes): void {
 		const base = this.main();

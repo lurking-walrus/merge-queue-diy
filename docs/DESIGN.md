@@ -276,8 +276,12 @@ Agents are the main users, so every state change is machine-readable:
   JSON block: `{"reason": "conflict" | "checks_failed" | "merge_failed",
   "conflicts_with": [..], "failed_checks": [..], "run_url": ".."}`.
 - `/queue` and `/dequeue` comments, accepted only from the repository's
-  owners, members and collaborators; a `queue:jump` label moves a PR to the
-  front of the next batch. `/queue unfreeze` resumes a frozen queue.
+  owners, members and collaborators. `/queue unfreeze` resumes a frozen queue.
+- A `queue:jump` label makes a PR high priority and `queue:low` low priority
+  (high wins if both are set). The line is ordered by level, then arrival; a
+  batch holds one level; low counts as normal after 4 hours. A batch under test
+  is never preempted: the check rollup cannot tell a queued job from a running
+  one, and a required job may not exist until the jobs before it finish.
 
 An agent subscribed to its PR sees the ejection, fixes or rebases, pushes, and
 the PR re-enters on its own.
@@ -299,6 +303,8 @@ settle_seconds: 120
 max_wait_seconds: 300    # ship a short batch rather than wait for a full one
 on_failure: bisect       # bisect | serial
 review_requirements: auto  # auto: follow the base branch's review rules | none
+jump_label: queue:jump   # high priority
+low_label: queue:low     # low priority
 ```
 
 Unknown keys are rejected, so a typo cannot silently disable a setting.

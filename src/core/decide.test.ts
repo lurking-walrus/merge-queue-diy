@@ -103,6 +103,102 @@ describe("decide", () => {
 		expect(step.state.entries.map((e) => e.number)).toEqual([3, 1, 2]);
 	});
 
+	const built = (step: ReturnType<typeof decide>) =>
+		step.actions.flatMap((a) => (a.type === "build" ? [a.members.map((m) => m.number)] : []))[0];
+	const summaries = (step: ReturnType<typeof decide>) =>
+		step.actions.flatMap((a) => (a.type === "report" ? [`${a.number} ${a.summary}`] : []));
+	const high = { labels: ["queue:jump"] };
+	const low = { labels: ["queue:low"] };
+
+	/** A queue busy testing PR 9, so the others wait in line. */
+	function busy(now: number, pulls: PullState[], state = emptyState()) {
+		if (!state.batch) {
+			state.entries = [{ number: 9, headSha: "head-9", enqueuedAt: 0 }];
+			state.batch = {
+				id: 1,
+				baseSha: "base-1",
+				members: [{ number: 9, headSha: "head-9" }],
+				sha: "batch-1",
+				branch: "mq/main/1",
+				status: "testing",
+			};
+			state.nextBatchId = 2;
+		}
+		return decide(
+			snap({
+				now,
+				state,
+				pulls: [...pulls, pull(9)],
+				batchChecks: { state: "pending", failed: [] },
+			}),
+		);
+	}
+	const line = (step: ReturnType<typeof decide>) =>
+		step.state.entries.map((e) => e.number).filter((n) => n !== 9);
+
+	it("orders the line high, normal, low and says so in each report", () => {
+		const step = busy(1000, [pull(1, low), pull(2), pull(3, high)]);
+		expect(line(step)).toEqual([3, 2, 1]);
+		expect(summaries(step)).toEqual([
+			"1 queued (#3 of 3, low priority)",
+			"2 queued (#2 of 3)",
+			"3 queued (#1 of 3, high priority)",
+			"9 testing in batch 1",
+		]);
+	});
+
+	it("applies a label changed while the PR waits, and undoes it when removed", () => {
+		const first = busy(1000, [pull(1), pull(2)]);
+		const later = busy(1001, [pull(1, low), pull(2), pull(3, high)], first.state);
+		expect(line(later)).toEqual([3, 2, 1]);
+		expect(summaries(later)).toContain("1 queued (#3 of 3, low priority)");
+		const removed = busy(1002, [pull(1), pull(2), pull(3)], later.state);
+		expect(line(removed)).toEqual([1, 2, 3]);
+	});
+
+	it("treats a PR with both labels as high", () => {
+		const step = busy(1000, [pull(1), pull(2, { labels: ["queue:low", "queue:jump"] })]);
+		expect(line(step)).toEqual([2, 1]);
+	});
+
+	it("never mixes levels in a batch", () => {
+		expect(built(decide(snap({ pulls: [pull(1, low), pull(2), pull(3, high)] })))).toEqual([3]);
+		expect(built(decide(snap({ pulls: [pull(1, low), pull(2), pull(3)] })))).toEqual([2, 3]);
+		expect(built(decide(snap({ pulls: [pull(1, low), pull(2, low)] })))).toEqual([1, 2]);
+	});
+
+	it("counts a low PR as normal after four hours, ahead of newer normal ones", () => {
+		const waiting = busy(0, [pull(1, low)]).state;
+		const fresh = [pull(1, low), pull(2)];
+		expect(line(busy(4 * 3600 - 1, fresh, waiting))).toEqual([2, 1]);
+		expect(line(busy(4 * 3600, fresh, waiting))).toEqual([1, 2]);
+	});
+
+	it("holds lower levels back while a higher PR settles", () => {
+		const config = { ...cfg, settleSeconds: 120 };
+		const step = decide(
+			snap({ config, pulls: [pull(1), pull(2, { ...high, headUpdatedAt: 950 })] }),
+		);
+		expect(built(step)).toBeUndefined();
+		expect(step.wakeAfterSeconds).toBe(70);
+	});
+
+	it("does not hold a high batch open to fill it", () => {
+		const config = { ...cfg, maxWaitSeconds: 300 };
+		const other = pull(2, { checks: { state: "pending", failed: [] } });
+		expect(built(decide(snap({ config, pulls: [pull(1), other] })))).toBeUndefined();
+		expect(built(decide(snap({ config, pulls: [pull(1, high), other] })))).toEqual([1]);
+	});
+
+	it("builds a high PR before the halves of a failed batch, and keeps them", () => {
+		const state = emptyState();
+		state.entries = [1, 2].map((n) => ({ number: n, headSha: `head-${n}`, enqueuedAt: 0 }));
+		state.pending = [[1], [2]];
+		const step = decide(snap({ state, pulls: [pull(1), pull(2), pull(3, high)] }));
+		expect(built(step)).toEqual([3]);
+		expect(step.state.pending).toEqual([[1], [2]]);
+	});
+
 	it("only queues labelled PRs when enqueue is `label`", () => {
 		const step = decide(
 			snap({
