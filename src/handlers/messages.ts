@@ -16,7 +16,15 @@ export interface QueueMessage extends Poke {
 	 * `sweep:<epoch>`, or a parent id plus `>base` for a fan-out.
 	 */
 	id: string;
+	/** How often it was put off instead of being dead-lettered. */
+	deferrals?: number;
 }
+
+/** The dead-letter queue's `retry` in sst.config.ts: the receive after which SQS gives up. */
+export const MAX_RECEIVES = 5;
+export const DEFER_SECONDS = 30 * 60;
+/** About 18 hours in all, counting the receives in between. */
+export const MAX_DEFERRALS = 24;
 
 /**
  * One group per queue (repository + base branch), so at most one reconcile

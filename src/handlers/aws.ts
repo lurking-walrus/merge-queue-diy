@@ -46,9 +46,13 @@ export function atExpression(epochSeconds: number): string {
 	return `at(${new Date(epochSeconds * 1000).toISOString().slice(0, 19)})`;
 }
 
-/** Stable per queue, so a newer wake-up replaces the pending one instead of piling up. */
+/**
+ * Stable per queue, so a newer wake-up replaces the pending one instead of
+ * piling up. A command or a failed run is not replaceable and gets its own.
+ */
 export function scheduleName(m: QueueMessage): string {
-	return `mq-wake-${createHash("sha256").update(messageGroupId(m)).digest("hex").slice(0, 48)}`;
+	const key = m.command || m.run ? `${messageGroupId(m)}|${m.id}` : messageGroupId(m);
+	return `mq-wake-${createHash("sha256").update(key).digest("hex").slice(0, 48)}`;
 }
 
 /**

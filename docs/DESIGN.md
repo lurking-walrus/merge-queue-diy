@@ -111,7 +111,11 @@ anything; the 10-minute sweep repairs a missed one. This is the property that
 makes the service safe to run on at-least-once delivery.
 
 **Failures.** A message that throws is redelivered, up to five times, then
-dead-lettered; later messages of its group wait, other groups do not. A message
+dead-lettered; later messages of its group wait, other groups do not. A
+`/dequeue` or a failed run exists only in its message and the sweep cannot
+recreate it, so on the last receive it is scheduled again 30 minutes later,
+up to 24 times. A lost `/queue` or unfreeze is not replayed (arriving late, it
+could overrule a newer `/dequeue`); it has to be repeated by hand. A message
 that could never succeed is settled instead: a queue whose base branch is gone
 with no open PR is forgotten, as is one stored under a renamed repository's old
 name. A repository the installation cannot see is skipped and its state kept.

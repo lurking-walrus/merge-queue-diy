@@ -929,6 +929,123 @@ describe("a failing message in a batch", () => {
 	});
 });
 
+describe("a message about to be dead-lettered that no sweep can recreate", () => {
+	const nth = (receive: number, m: QueueMessage, id = "m") =>
+		({
+			...rec(id, m),
+			attributes: {
+				MessageGroupId: messageGroupId(m),
+				ApproximateReceiveCount: String(receive),
+			},
+		}) as SQSEvent["Records"][number];
+
+	/** A queued, untested PR and a `/dequeue` for it. */
+	async function dequeueing() {
+		const w = reconcileWorld("mode: enforce\nrequired_checks: [ci]\nsettle_seconds: 600\n");
+		const pr = w.fake.openPull({ "a.txt": "a" });
+		w.fake.finishCi();
+		await handleMessage(w.deps, w.poke());
+		const m = w.poke({ command: { kind: "dequeue", number: pr }, base: null, id: "webhook:c" });
+		return { ...w, pr, m };
+	}
+
+	const answer = (status: number, headers?: Record<string, string>) =>
+		HttpResponse.json({ message: "no" }, { status, headers });
+	const PULL = `${API}/repos/${FAKE_OWNER}/${FAKE_REPO}/pulls/:number`;
+
+	it.each([
+		["a secondary rate limit", 403, { "retry-after": "60" }],
+		["a 429", 429, {}],
+		["a server error", 503, {}],
+	] as [string, number, Record<string, string>][])(
+		"delivers a /dequeue again later after %s, and it then takes effect",
+		async (_, status, headers) => {
+			const w = await dequeueing();
+			github.server.use(http.get(PULL, () => answer(status, headers), { once: true }));
+			w.wakes.length = 0;
+
+			expect(await failedIds(w.deps, [nth(5, w.m)])).toEqual([]);
+
+			expect(w.wakes).toEqual([{ m: { ...w.m, deferrals: 1 }, at: w.fake.now + 30 * 60 }]);
+			await handleMessage(w.deps, w.wakes[0]?.m as QueueMessage);
+			expect(w.sent).toEqual([expect.objectContaining({ base: "main", command: w.m.command })]);
+		},
+	);
+
+	it("leaves it to SQS while receives remain", async () => {
+		const w = await dequeueing();
+		github.server.use(http.get(PULL, () => answer(503)));
+		w.wakes.length = 0;
+		expect(await failedIds(w.deps, [nth(4, w.m)])).toEqual(["m"]);
+		expect(w.wakes).toEqual([]);
+	});
+
+	it("gives up to the dead-letter queue after a day of trying", async () => {
+		const w = await dequeueing();
+		github.server.use(http.get(PULL, () => answer(503)));
+		w.wakes.length = 0;
+		expect(await failedIds(w.deps, [nth(5, { ...w.m, deferrals: 24 } as QueueMessage)])).toEqual([
+			"m",
+		]);
+		expect(w.wakes).toEqual([]);
+	});
+
+	it("keeps the message when it cannot be scheduled", async () => {
+		const w = await dequeueing();
+		github.server.use(http.get(PULL, () => answer(503)));
+		const waker = { wakeAt: async () => Promise.reject(new Error("throttled")) };
+		expect(await failedIds({ ...w.deps, waker }, [nth(5, w.m)])).toEqual(["m"]);
+	});
+
+	it("also saves one waiting behind a failed message of its group", async () => {
+		const w = await dequeueing();
+		github.server.use(http.get(PULL, () => answer(503)));
+		w.wakes.length = 0;
+		const behind = { ...w.m, id: "webhook:behind" };
+		const records = [nth(2, w.m, "first"), nth(5, behind, "behind")];
+		expect(await failedIds(w.deps, records)).toEqual(["first"]);
+		expect(w.wakes.map((x) => x.m.id)).toEqual(["webhook:behind"]);
+	});
+
+	it("delivers a failed run's message again later", async () => {
+		const w = reconcileWorld();
+		const deps = { ...w.deps, github: async () => Promise.reject(refusal(502)) };
+		const m = w.poke({ base: null, run: { id: 7, attempt: 1 }, id: "run:7:1" });
+		expect(await failedIds(deps, [nth(5, m)])).toEqual([]);
+		expect(w.wakes.map((x) => x.m)).toEqual([{ ...m, deferrals: 1 }]);
+	});
+
+	it.each([
+		["a poke the sweep repeats", {}],
+		["a /queue, which could overrule a later /dequeue", { command: { kind: "queue", number: 1 } }],
+		["an unfreeze", { command: { kind: "unfreeze" }, base: null }],
+	] as [string, Partial<QueueMessage>][])("does not defer %s", async (_, o) => {
+		const w = reconcileWorld();
+		const deps = { ...w.deps, github: async () => Promise.reject(refusal(502)) };
+		expect(await failedIds(deps, [nth(5, w.poke(o))])).toEqual(["m"]);
+		expect(w.wakes).toEqual([]);
+	});
+
+	it("does not keep one for a repository that has disappeared", async () => {
+		const w = await dequeueing();
+		const deps: ReconcileDeps = {
+			...w.deps,
+			github: async () => Promise.reject(refusal(404, "Not Found")),
+		};
+		w.wakes.length = 0;
+		expect(await failedIds(deps, [nth(5, w.m)])).toEqual([]);
+		expect(w.wakes).toEqual([]);
+	});
+
+	it("schedules each such message apart from the queue's wake-up", () => {
+		const poke = { installationId: 42, owner: "o", repo: "r", base: "main" };
+		const a = { ...poke, id: "webhook:a", command: { kind: "dequeue" as const, number: 1 } };
+		const b = { ...a, id: "webhook:b" };
+		expect(new Set([a, b, { ...poke, id: "wake:1" }].map(scheduleName)).size).toBe(3);
+		expect(scheduleName({ ...poke, id: "wake:1" })).toBe(scheduleName({ ...poke, id: "wake:2" }));
+	});
+});
+
 describe("a repository that cannot get a token", () => {
 	const OLD = "old-widgets";
 	const key = (base: string, repo = OLD) => ({ owner: FAKE_OWNER, repo, base });
