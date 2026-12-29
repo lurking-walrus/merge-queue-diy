@@ -32,6 +32,7 @@ describe("planRerun", () => {
 		["a workflow-wide permission", "", "permissions: { packages: write }", /packages: write/],
 		["a secret", `    env: { DB: "\${{ secrets.DATABASE_URL }}" }`, "", /secret/],
 		["an indexed secret", `    env: { DB: "\${{ secrets['DB'] }}" }`, "", /secret/],
+		["a secret in capitals", `    env: { DB: "\${{ SECRETS.DATABASE_URL }}" }`, "", /secret/],
 		["every secret", `    env: { ALL: "\${{ toJSON(secrets) }}" }`, "", /secret/],
 		["a workflow-wide secret", "", `env: { K: "\${{ secrets.KEY }}" }`, /secret/],
 	])("refuses a job with %s", (_what, body, top, why) => {
@@ -42,6 +43,16 @@ describe("planRerun", () => {
 		"refuses a job called %s even when it holds nothing",
 		(name) => {
 			expect(risk(job(`    name: ${name}`), name)).toContain(name);
+		},
+	);
+
+	it.each(["Deploy guards", "deploy-guards", "Deploy logs print no secrets"])(
+		"allows %s, which checks the deploy workflow, unless it holds something",
+		(name) => {
+			expect(risk(job(`    name: ${name}`), name)).toBeNull();
+			expect(risk(job(`    name: ${name}\n    environment: production`), name)).toMatch(
+				/environment/,
+			);
 		},
 	);
 

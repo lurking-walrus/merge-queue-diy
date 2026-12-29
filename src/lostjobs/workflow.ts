@@ -40,10 +40,12 @@ const REPORTING_SCOPES = new Set(["checks", "statuses", "security-events"]);
 /**
  * "Migrate" is left out on purpose: most jobs called that test migrations on a
  * throwaway database, and one that reaches a real database needs a secret, an
- * environment or an identity token to do it.
+ * environment or an identity token to do it. "Deploy guards" and "Deploy logs"
+ * name checks that read the deploy workflow.
  */
-const CHANGES_THINGS = /deploy|releas|publish|provision|promot|roll-?back|\bappl(y|ies)\b/i;
-const SECRET = /\bsecrets\b(?:\s*\.\s*([\w-]+)|\s*\[\s*'([\w-]+)'\s*\])?/g;
+const CHANGES_THINGS =
+	/deploy(?![ _-]?(?:guards?|logs?)\b)|releas|publish|provision|promot|roll-?back|\bappl(y|ies)\b/i;
+const SECRET = /\bsecrets\b(?:\s*\.\s*([\w-]+)|\s*\[\s*'([\w-]+)'\s*\])?/gi;
 const MAX_DEPTH = 5;
 
 function secretRisk(...parts: unknown[]): string | null {
