@@ -73,6 +73,8 @@ jobs:
           mask-aws-account-id: true
           aws-region: ${{ vars.AWS_REGION }}
 
+      - uses: lurking-walrus/gh-automation/actions/guard-deploy-log@cd95c3da321e2d7b0832a4c3b75cf99e5c585898
+
       - name: Deploy
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
@@ -81,6 +83,6 @@ jobs:
           RESOURCE_OWNER: ${{ vars.RESOURCE_OWNER }}
           MERGE_QUEUE_ROLE_BOUNDARY_ARN: ${{ secrets.MERGE_QUEUE_ROLE_BOUNDARY_ARN }}
           LOST_JOBS_MODE: ${{ vars.LOST_JOBS_MODE }}
-        # scripts/guard-deploy-log.sh withholds any line that carries a Lambda
+        # $GUARD_DEPLOY_LOG withholds any line that carries a Lambda
         # environment or a secret value and fails the step if one appears.
-        run: ./scripts/guard-deploy-log.sh pnpm sst deploy --stage production
+        run: '"$GUARD_DEPLOY_LOG" pnpm sst deploy --stage production'
