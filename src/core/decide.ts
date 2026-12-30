@@ -21,6 +21,7 @@ import type {
 	Entry,
 	LandResult,
 	Member,
+	MergeFailureKind,
 	PullState,
 	QueueState,
 	Snapshot,
@@ -83,6 +84,14 @@ function landAction(cfg: RepoConfig, b: Batch): Action {
 
 const STALLED_BATCH_SECONDS = 30 * 60;
 
+/** How many failed merges eject a PR. */
+const MERGE_ATTEMPTS: Record<Exclude<MergeFailureKind, "final">, number> = {
+	retry: 3,
+	outage: 6,
+};
+/** The wait after the first, second, ... failed merge. The last one repeats. */
+const MERGE_RETRY_SECONDS = [60, 5 * 60, 10 * 60];
+
 /** A low-priority PR queued this long counts as normal, so it cannot wait for ever. */
 const LOW_AGES_SECONDS = 4 * 60 * 60;
 
@@ -138,6 +147,31 @@ export function decide(snap: Snapshot): Step {
 		return why.length > 0 ? why.join(", ") : null;
 	};
 
+	// `strict` makes GitHub refuse every merge of a batch after the first, so
+	// enforce mode pauses while it is on and resumes by itself once it is off.
+	const pausedByStrict = cfg.mode === "enforce" && snap.strictChecks;
+	const active = cfg.mode === "enforce" && st.frozen === null && !pausedByStrict;
+
+	const abandon = (b: Batch) => {
+		if (b.sha) actions.push({ type: "cancelRuns", sha: b.sha });
+		if (b.branch) actions.push({ type: "deleteBranch", branch: b.branch });
+		st.batch = null;
+	};
+
+	// A batch waiting to retry a merge is let go when the queue stops, or when a
+	// member is pushed to or taken out. One no longer open may have merged.
+	const entryOf = (n: number) => st.entries.find((e) => e.number === n);
+	if (st.batch?.status === "landing") {
+		const members = st.batch.members;
+		const changed = members.some((m) => {
+			const p = pulls.get(m.number);
+			return p && (p.headSha !== m.headSha || !wanted(p) || reviewsBlocking(p) !== null);
+		});
+		if (members.some((m) => entryOf(m.number)?.mergeFailures) && (!active || changed)) {
+			abandon(st.batch);
+		}
+	}
+
 	// --- Sync the queue with the open pull requests ------------------------
 	// Members of a landing batch are exempt: they disappear from the open list
 	// one by one as they merge, and that must not look like a dequeue.
@@ -170,17 +204,6 @@ export function decide(snap: Snapshot): Step {
 		(a, b) => level(a) - level(b) || a.enqueuedAt - b.enqueuedAt || a.number - b.number,
 	);
 
-	const abandon = (b: Batch) => {
-		if (b.sha) actions.push({ type: "cancelRuns", sha: b.sha });
-		if (b.branch) actions.push({ type: "deleteBranch", branch: b.branch });
-		st.batch = null;
-	};
-
-	// `strict` makes GitHub refuse every merge of a batch after the first, so
-	// enforce mode pauses while it is on and resumes by itself once it is off.
-	const pausedByStrict = cfg.mode === "enforce" && snap.strictChecks;
-	const active = cfg.mode === "enforce" && st.frozen === null && !pausedByStrict;
-
 	// Switched to shadow, frozen or paused, with a batch in flight: stop paying for it.
 	if (!active && st.batch && st.batch.status !== "landing") abandon(st.batch);
 
@@ -192,7 +215,9 @@ export function decide(snap: Snapshot): Step {
 		);
 		if (b.status === "landing") {
 			// Re-emitted until a result comes back; the lander refuses a moved base.
-			actions.push(landAction(cfg, b));
+			const retryAt = Math.max(0, ...b.members.map((m) => entryOf(m.number)?.retryAt ?? 0));
+			if (retryAt > now) wakeIn(retryAt - now);
+			else actions.push(landAction(cfg, b));
 		} else if (!intact) {
 			// A member was pushed to, closed or dequeued. What was tested no longer
 			// describes what would land, and the split plan no longer applies.
@@ -230,26 +255,28 @@ export function decide(snap: Snapshot): Step {
 	if (active && !st.batch) {
 		const settledAt = (e: Entry) => (pulls.get(e.number)?.headUpdatedAt ?? now) + cfg.settleSeconds;
 		let group: Entry[] = [];
+		// A PR whose merge is to be retried later does not hold up the others.
+		const cooling = (e: Entry) => (e.retryAt ?? 0) > now;
+		const ready = st.entries.filter((e) => !cooling(e));
+		for (const e of st.entries) if (cooling(e)) wakeIn((e.retryAt ?? now) - now);
 
 		// A failed batch's halves go first, in order, before anything new. Only a
 		// high-priority PR goes ahead of a half that holds none.
-		const high = st.entries.filter((e) => level(e) === HIGH).map((e) => e.number);
+		const high = ready.filter((e) => level(e) === HIGH).map((e) => e.number);
 		while (group.length === 0 && st.pending.length > 0) {
 			if (high.length > 0 && !st.pending[0]?.some((n) => high.includes(n))) break;
 			const numbers = st.pending.shift() ?? [];
-			group = st.entries.filter((e) => numbers.includes(e.number));
+			group = ready.filter((e) => numbers.includes(e.number));
 		}
 
 		if (group.length === 0) {
-			const unsettled = st.entries.filter((e) => settledAt(e) > now);
+			const unsettled = ready.filter((e) => settledAt(e) > now);
 			for (const e of unsettled) wakeIn(settledAt(e) - now);
 			// A batch holds one level, the best one queued: nothing lower shares its
 			// risk of failing, or starts while it is still settling.
-			const first = st.entries[0];
+			const first = ready[0];
 			const top = first ? level(first) : NORMAL;
-			group = st.entries
-				.filter((e) => level(e) === top && settledAt(e) <= now)
-				.slice(0, cfg.batchSize);
+			group = ready.filter((e) => level(e) === top && settledAt(e) <= now).slice(0, cfg.batchSize);
 
 			// A high-priority batch does not wait to fill up.
 			if (top !== HIGH && group.length > 0 && group.length < cfg.batchSize) {
@@ -328,9 +355,15 @@ export function decide(snap: Snapshot): Step {
 		} else if (pausedByStrict && !(inBatch.has(p.number) && st.batch?.status === "landing")) {
 			if (wanted(p)) report = { state: "waiting", summary: strictSummary(snap.baseBranch) };
 		} else if (inBatch.has(p.number) && st.batch) {
+			const failures = entryOf(p.number)?.mergeFailures;
 			report =
 				st.batch.status === "landing"
-					? { state: "landing", summary: `landing with batch ${st.batch.id}` }
+					? {
+							state: "landing",
+							summary: failures
+								? `merge attempt ${failures} failed, retrying with batch ${st.batch.id}`
+								: `landing with batch ${st.batch.id}`,
+						}
 					: {
 							state: "testing",
 							summary: stalledBatch
@@ -341,7 +374,8 @@ export function decide(snap: Snapshot): Step {
 		} else if (position >= 0) {
 			const entry = waitingLine[position];
 			const priority = entry ? level(entry) : NORMAL;
-			const note = priority === HIGH ? ", high priority" : priority === LOW ? ", low priority" : "";
+			let note = priority === HIGH ? ", high priority" : priority === LOW ? ", low priority" : "";
+			if (entry?.mergeFailures) note += `, merge attempt ${entry.mergeFailures} failed`;
 			report = {
 				state: "queued",
 				summary: `${prefix}queued (#${position + 1} of ${waitingLine.length}${note})`,
@@ -451,7 +485,7 @@ export function applyBuildResult(state: QueueState, res: BuildResult): Step {
 }
 
 /** Fold the outcome of a `land` action into the state. */
-export function applyLandResult(state: QueueState, res: LandResult): Step {
+export function applyLandResult(state: QueueState, res: LandResult, now: number): Step {
 	const st = structuredClone(state);
 	const actions: Action[] = [];
 	const b = st.batch;
@@ -459,17 +493,33 @@ export function applyLandResult(state: QueueState, res: LandResult): Step {
 		return { state: st, actions, wakeAfterSeconds: null };
 	}
 	st.entries = st.entries.filter((e) => !res.merged.includes(e.number));
-	if (b.branch) actions.push({ type: "deleteBranch", branch: b.branch });
-	st.batch = null;
 
-	// Whatever did not merge stays queued and is rebuilt on the new base, except
-	// the PR GitHub refused: retrying the same commit would loop forever.
+	// Whatever did not merge stays queued, except a PR GitHub refused for good or
+	// too often: retrying the same commit would loop forever.
 	const failed = res.failed;
-	if (failed) {
-		const member = b.members.find((m) => m.number === failed.number);
-		if (member) {
-			eject(st, actions, member, "merge_failed", { message: failed.message, batch: b.id });
+	let retrySame = false;
+	const member = failed && b.members.find((m) => m.number === failed.number);
+	if (failed && member) {
+		const entry = st.entries.find((e) => e.number === member.number);
+		const failures = (entry?.mergeFailures ?? 0) + 1;
+		if (entry && failed.kind !== "final" && failures < MERGE_ATTEMPTS[failed.kind]) {
+			const wait = MERGE_RETRY_SECONDS[failures - 1] ?? MERGE_RETRY_SECONDS.at(-1) ?? 0;
+			entry.mergeFailures = failures;
+			entry.retryAt = now + wait;
+			// With nothing merged the base has not moved: what CI tested still stands.
+			retrySame = res.merged.length === 0;
+		} else {
+			eject(st, actions, member, "merge_failed", {
+				message: failed.message,
+				batch: b.id,
+				...(failed.kind === "final" ? {} : { attempts: failures }),
+				...(failed.stacked ? { stacked: true } : {}),
+			});
 		}
+	}
+	if (!retrySame) {
+		if (b.branch) actions.push({ type: "deleteBranch", branch: b.branch });
+		st.batch = null;
 	}
 
 	if (res.treeMatches === false) {

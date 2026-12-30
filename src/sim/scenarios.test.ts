@@ -6,7 +6,7 @@ import { FakeGitHub } from "../github/fake";
 import { adapterFor, interceptGitHub } from "../github/testing";
 import type { GitHubPort } from "../ports";
 import { reconcile } from "../reconcile";
-import type { Changes, CiFn, Tree } from "./github";
+import type { Changes, CiFn, MergeRefusal, Tree } from "./github";
 import { MemoryStore, SimGitHub } from "./github";
 
 function config(overrides: Record<string, unknown> = {}): RepoConfig {
@@ -30,6 +30,7 @@ interface World {
 	setLabels(number: number, labels: string[]): void;
 	pushToBase(changes: Changes): void;
 	closePull(number: number): void;
+	refuseMerge(number: number, refusal: MergeRefusal): void;
 	requireReviews(r: Partial<ReviewRequirements>): void;
 	requireUpToDate(on: boolean): void;
 	openConversation(number: number): void;
@@ -345,6 +346,80 @@ describe.each(worlds)("merge queue, end to end against $name", ({ make }) => {
 		expect(sim.pullState(a)).toBe("merged");
 		expect(sim.queueCheck(a)).toBe("landed with batch 1");
 		expect(sim.queueCheck(b)).toBe("landed with batch 1");
+	});
+
+	/** Two PRs in one batch, the first of whose merges GitHub refuses. */
+	async function refusedFirst(refusal: MergeRefusal) {
+		const world = setup(config({ pr_checks: [] }));
+		const { sim, port, store, cfg } = world;
+		const a = sim.openPull({ "a.txt": "a" });
+		const b = sim.openPull({ "b.txt": "b" });
+		sim.refuseMerge(a, refusal);
+		await reconcile(port, store, cfg, sim.now);
+		sim.finishCi();
+		await reconcile(port, store, cfg, sim.now);
+		return { ...world, a, b };
+	}
+
+	it("ejects a PR refused for good, never calling it landed, and lands the next one", async () => {
+		const message = "This pull request is part of a stack and cannot be merged with this endpoint.";
+		const { sim, port, store, cfg, a, b } = await refusedFirst({ status: 405, message });
+
+		expect(sim.queueCheck(a)).toBe("ejected: merge_failed");
+		expect(sim.lastReport(a)?.state).toBe("ejected");
+		expect(sim.comments.map((c) => [c.number, c.payload])).toEqual([
+			[a, { reason: "merge_failed", message, batch: 1, stacked: true }],
+		]);
+
+		await drive(sim, port, store, cfg);
+		expect([sim.pullState(a), sim.pullState(b)]).toEqual(["open", "merged"]);
+		expect(sim.queueCheck(b)).toMatch(/^landed with batch/);
+	});
+
+	it.each([
+		["a refusal", 405, "Base branch was modified. Review and try the merge again."],
+		["a 502", 502, "Server Error"],
+		["no answer", undefined, "fetch failed"],
+	])("retries after %s, later, and lands without testing again", async (_, status, message) => {
+		const { sim, port, store, cfg, a, b } = await refusedFirst({ status, message, times: 1 });
+
+		expect(sim.pullState(a)).toBe("open");
+		expect(sim.queueCheck(a)).toBe("merge attempt 1 failed, retrying with batch 1");
+		// Another look before the wait is over does not use up an attempt.
+		expect((await reconcile(port, store, cfg, sim.now)).actions.land).toBeUndefined();
+
+		await drive(sim, port, store, cfg);
+		expect([sim.pullState(a), sim.pullState(b)]).toEqual(["merged", "merged"]);
+		expect(sim.queueCheck(a)).toBe("landed with batch 1");
+		expect(sim.batchRuns()).toBe(1);
+		expect(sim.comments).toEqual([]);
+	});
+
+	it.each([
+		[3, 405, "Pull Request is not mergeable"],
+		[6, 503, "Service Unavailable"],
+	])(
+		"ejects after %i failed merges (HTTP %i) and lands the next one",
+		async (n, status, message) => {
+			const { sim, port, store, cfg, a, b } = await refusedFirst({ status, message });
+
+			await drive(sim, port, store, cfg);
+
+			expect([sim.pullState(a), sim.pullState(b)]).toEqual(["open", "merged"]);
+			expect(sim.queueCheck(a)).toBe("ejected: merge_failed");
+			expect(sim.comments.map((c) => [c.number, c.payload.attempts])).toEqual([[a, n]]);
+		},
+	);
+
+	it("lets go of a batch waiting to retry when a member is dequeued", async () => {
+		const { sim, port, store, cfg, a, b } = await refusedFirst({ status: 405, message: "no" });
+		store.state = applyCommand(store.state, { kind: "dequeue", number: a });
+
+		await drive(sim, port, store, cfg);
+
+		expect([sim.pullState(a), sim.pullState(b)]).toEqual(["open", "merged"]);
+		expect(sim.queueCheck(a)).toBe("held by /dequeue");
+		expect(sim.comments).toEqual([]);
 	});
 
 	it("ejects a textual conflict before spending CI on it", async () => {

@@ -21,6 +21,7 @@ import type {
 	Rollup,
 } from "../core/types";
 import { emptyState, NO_REVIEW_REQUIREMENTS } from "../core/types";
+import { mergeFailure } from "../github/adapter";
 import type { GitHubPort, QueueRead, QueueStore } from "../ports";
 
 type ActionOf<T extends Action["type"]> = Extract<Action, { type: T }>;
@@ -48,6 +49,14 @@ interface SimPull {
 	/** One entry per review conversation: true once resolved. */
 	conversations: boolean[];
 	approvers: Set<string>;
+}
+
+/** How GitHub answers a PR merge it does not do. No `status`: no answer at all. */
+export interface MergeRefusal {
+	status?: number;
+	message: string;
+	/** Refuse this many times; absent: every time. */
+	times?: number;
 }
 
 export interface CiRun {
@@ -111,6 +120,7 @@ export class SimGitHub implements GitHubPort {
 	private counter = 0;
 	private reviewRules: ReviewRequirements = { ...NO_REVIEW_REQUIREMENTS };
 	private strict = false;
+	private readonly refusals = new Map<number, MergeRefusal>();
 
 	constructor(private readonly opts: { ci?: CiFn; branchPrefix?: string; initial?: Tree } = {}) {
 		this.branches.set("main", this.commit(opts.initial ?? { "README.md": "hello" }, []));
@@ -179,6 +189,10 @@ export class SimGitHub implements GitHubPort {
 
 	approve(number: number, reviewer: string): void {
 		this.pull(number).approvers.add(reviewer);
+	}
+
+	refuseMerge(number: number, refusal: MergeRefusal): void {
+		this.refusals.set(number, { ...refusal });
 	}
 
 	closePull(number: number): void {
@@ -324,18 +338,25 @@ export class SimGitHub implements GitHubPort {
 		for (const m of a.members) {
 			const p = this.pull(m.number);
 			if (p.state !== "open" || p.headSha !== m.headSha) {
-				failed = { number: m.number, message: "head changed or pull request closed" };
+				const message = "head changed or pull request closed";
+				failed = { number: m.number, message, kind: "final" };
 				break;
 			}
 			if (a.mergeMethod === "squash") {
+				this.queueCheckTitles.set(m.headSha, `merging with batch ${a.batchId}`);
+				const refusal = this.refusals.get(m.number);
+				if (refusal && (refusal.times === undefined || refusal.times-- > 0)) {
+					failed = mergeFailure(m.number, refusal.message, { status: refusal.status });
+					break;
+				}
 				const tree = merge3(this.tree(p.forkBase), this.mainTree(), this.tree(p.headSha));
 				if (tree === null) {
-					failed = { number: m.number, message: "merge conflict" };
+					failed = { number: m.number, message: "merge conflict", kind: "retry" };
 					break;
 				}
 				this.branches.set("main", this.commit(tree, [this.main()]));
 			}
-			// Like the adapter: the check turns green as the PR lands.
+			// Like the adapter: the check says landed only once the PR has merged.
 			this.queueCheckTitles.set(m.headSha, `landed with batch ${a.batchId}`);
 			p.state = "merged";
 			merged.push(m.number);

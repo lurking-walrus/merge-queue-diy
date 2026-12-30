@@ -61,6 +61,10 @@ export interface Entry {
 	headSha: string;
 	/** Epoch seconds. Drives `maxWaitSeconds`. */
 	enqueuedAt: number;
+	/** Merges of this head that failed for a reason that may pass. Absent: none. */
+	mergeFailures?: number;
+	/** Epoch seconds before which the merge is not tried again. */
+	retryAt?: number;
 }
 
 export interface Member {
@@ -242,6 +246,10 @@ export interface EjectionPayload {
 	failed_checks?: string[];
 	batch?: number;
 	message?: string;
+	/** Set when the queue gave up after this many failed merge attempts. */
+	attempts?: number;
+	/** GitHub refused because the PR is part of a stack. */
+	stacked?: boolean;
 }
 
 export interface BuildResult {
@@ -252,6 +260,19 @@ export interface BuildResult {
 	conflicts: { number: number; conflictsWith: number[] }[];
 }
 
+/**
+ * `final`: it cannot fix itself. `retry`: it might. `outage`: GitHub did not
+ * answer, answered 5xx or limited the rate, so it is given longer.
+ */
+export type MergeFailureKind = "final" | "retry" | "outage";
+
+export interface MergeFailure {
+	number: number;
+	message: string;
+	kind: MergeFailureKind;
+	stacked?: boolean;
+}
+
 export interface LandResult {
 	batchId: number;
 	/** The base branch had moved, so nothing was attempted. */
@@ -259,7 +280,7 @@ export interface LandResult {
 	/** PRs merged, in order. May be a prefix of the batch. */
 	merged: number[];
 	/** The first PR that could not be merged, if any. */
-	failed: { number: number; message: string } | null;
+	failed: MergeFailure | null;
 	/** Whether the landed tree equals the tested tree. Null when landing was partial. */
 	treeMatches: boolean | null;
 }

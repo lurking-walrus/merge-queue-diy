@@ -20,6 +20,7 @@ import {
 	type Changes,
 	type CiFn,
 	type CiRun,
+	type MergeRefusal,
 	merge3,
 	type Tree,
 	treeId,
@@ -137,6 +138,7 @@ export class FakeGitHub {
 	readonly awaitingRerun = new Set<string>();
 	private reviewRules: ReviewRequirements = { ...NO_REVIEW_REQUIREMENTS };
 	private strict = false;
+	private readonly refusals = new Map<number, MergeRefusal>();
 	private ids = 0;
 	private counter = 0;
 
@@ -205,6 +207,10 @@ export class FakeGitHub {
 	pushToBase(changes: Changes): void {
 		const base = this.main();
 		this.setRef("main", this.commit(apply(this.tree(base), changes), [base], "direct push"));
+	}
+
+	refuseMerge(number: number, refusal: MergeRefusal): void {
+		this.refusals.set(number, { ...refusal });
 	}
 
 	closePull(number: number): void {
@@ -663,6 +669,12 @@ export class FakeGitHub {
 			if (latest?.status !== "completed" || latest.conclusion !== "success") {
 				throw new HttpError(405, 'Required status check "merge-queue" is expected.');
 			}
+		}
+		const refusal = this.refusals.get(p.number);
+		if (refusal && (refusal.times === undefined || refusal.times-- > 0)) {
+			// No status: the connection drops.
+			if (refusal.status === undefined) throw new TypeError("fetch failed");
+			throw new HttpError(refusal.status, refusal.message);
 		}
 		const main = this.main();
 		const tree = merge3(
