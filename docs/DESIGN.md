@@ -248,6 +248,28 @@ single fast-forward of `main` to the tested SHA — atomic, one push event, and
 GitHub marks every PR *Merged* because its head is now an ancestor. Strictly
 stronger, but it puts merge commits on `main`. Offered per repo.
 
+### A merge GitHub does not do
+
+The check must be green for the ruleset to allow the merge, so just before it
+reads `merging with batch N`; `landed with batch N` is written only after
+GitHub confirms the merge (in merge mode, the fast-forward). A merge whose
+answer was lost is recognised by reading the PR again.
+
+| GitHub's answer | What happens |
+| --- | --- |
+| A stacked PR, 403, 404, 410, merge method not allowed, still a draft, head changed or PR closed | Ejected at once |
+| Anything else, such as `Pull Request is not mergeable` | Up to 3 attempts, then ejected |
+| 5xx, network error, rate limit | Up to 6 attempts, then ejected |
+
+The waits between attempts are 1, 5, then 10 minutes. The count is kept on the
+queue entry (`mergeFailures`, `retryAt`) for that head. While nothing has
+merged the batch is kept and landing is retried without a new CI run, holding
+the queue for at most about 6 minutes (36 in an outage); after a partial
+landing the rest is rebuilt, and the PR waiting to retry does not hold it up.
+A batch waiting to retry is dropped when a member is pushed to or taken out.
+The ejection comment quotes GitHub's reason. Stacks are not supported: a
+stacked PR is refused when its merge is tried.
+
 ### A batch whose machine went away
 
 A check that failed only because its runner disappeared says nothing about the
@@ -261,8 +283,8 @@ required check, `merge-queue`, pinned to this app's integration id so nothing
 else can satisfy it, with `strict` off.
 
 - The app posts `merge-queue` on every PR head: `queued (#3 of 7)`, `testing
-  in batch 41`, `ejected: conflict with #212`. It turns green only at the
-  moment the app lands the PR.
+  in batch 41`, `ejected: conflict with #212`. It turns green only when the
+  app is about to merge the PR (§6).
 - No ruleset bypass is needed in squash mode. Merge mode needs the app as a
   bypass actor for the "require a pull request" rule.
 - A human who must land something by hand uses their existing admin bypass,

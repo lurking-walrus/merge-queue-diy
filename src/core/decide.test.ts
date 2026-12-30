@@ -247,13 +247,17 @@ describe("applyBuildResult", () => {
 
 describe("applyLandResult", () => {
 	it("freezes the queue and raises an issue when the landed tree differs", () => {
-		const step = applyLandResult(landing(), {
-			batchId: 7,
-			baseMoved: false,
-			merged: [1, 2],
-			failed: null,
-			treeMatches: false,
-		});
+		const step = applyLandResult(
+			landing(),
+			{
+				batchId: 7,
+				baseMoved: false,
+				merged: [1, 2],
+				failed: null,
+				treeMatches: false,
+			},
+			100,
+		);
 		expect(step.state.frozen).toMatch(/batch 7/);
 		expect(step.actions.map((a) => a.type)).toEqual(["deleteBranch", "openIssue"]);
 
@@ -267,25 +271,33 @@ describe("applyLandResult", () => {
 	});
 
 	it("requeues the rest when the base moved under a landing", () => {
-		const step = applyLandResult(landing(), {
-			batchId: 7,
-			baseMoved: true,
-			merged: [],
-			failed: null,
-			treeMatches: null,
-		});
+		const step = applyLandResult(
+			landing(),
+			{
+				batchId: 7,
+				baseMoved: true,
+				merged: [],
+				failed: null,
+				treeMatches: null,
+			},
+			100,
+		);
 		expect(step.state.batch).toBeNull();
 		expect(step.state.entries.map((e) => e.number)).toEqual([1, 2]);
 	});
 
 	it("ejects the PR GitHub refused instead of retrying it forever", () => {
-		const step = applyLandResult(landing(), {
-			batchId: 7,
-			baseMoved: false,
-			merged: [1],
-			failed: { number: 2, message: "405 not mergeable" },
-			treeMatches: null,
-		});
+		const step = applyLandResult(
+			landing(),
+			{
+				batchId: 7,
+				baseMoved: false,
+				merged: [1],
+				failed: { number: 2, message: "405 not mergeable", kind: "final" },
+				treeMatches: null,
+			},
+			100,
+		);
 		expect(step.state.entries).toEqual([]);
 		expect(step.state.ejected["2"]).toEqual({
 			headSha: "head-2",

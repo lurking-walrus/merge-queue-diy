@@ -437,10 +437,78 @@ describe("land", () => {
 			batchId: 7,
 			baseMoved: false,
 			merged: [a],
-			failed: { number: b, message: "Pull Request is not mergeable" },
+			failed: { number: b, message: "Pull Request is not mergeable", kind: "retry" },
 			treeMatches: null,
 		});
 		expect(fake.pullState(c)).toBe("open");
+	});
+
+	it("says merging, not landed, on a PR GitHub did not merge", async () => {
+		const { fake, gh } = world();
+		const a = fake.openPull({ "a.txt": "a" });
+		fake.refuseMerge(a, { status: 405, message: "no" });
+
+		await gh.land(landAction(fake, [a], fake.headOf(a)));
+
+		expect(fake.queueCheck(a)).toBe("merging with batch 7");
+	});
+
+	it("takes a merge whose answer was lost as merged", async () => {
+		const { fake, gh } = world();
+		const a = fake.openPull({ "a.txt": "a" });
+		const action = landAction(fake, [a], fake.headOf(a));
+		github.server.use(
+			http.put(`${REPO_URL}/pulls/${a}/merge`, async ({ request }) => {
+				await fake.handle(request);
+				return HttpResponse.json({ message: "Server Error" }, { status: 502 });
+			}),
+		);
+
+		expect(await gh.land(action)).toMatchObject({ merged: [a], failed: null });
+		expect(fake.queueCheck(a)).toBe("landed with batch 7");
+		// Asked again, with the base now moved.
+		expect(await gh.land(action)).toMatchObject({ merged: [a], baseMoved: true });
+	});
+
+	it("reads a stacked PR from the pull request itself, whatever the message says", async () => {
+		const { fake, gh } = world();
+		const a = fake.openPull({ "a.txt": "a" });
+		const head = fake.headOf(a);
+		github.server.use(
+			http.get(`${REPO_URL}/pulls/${a}`, () =>
+				HttpResponse.json({ state: "open", merged: false, head: { sha: head }, stack: { id: 1 } }),
+			),
+			http.put(`${REPO_URL}/pulls/${a}/merge`, () =>
+				HttpResponse.json({ message: "Method Not Allowed" }, { status: 405 }),
+			),
+		);
+
+		const res = await gh.land(landAction(fake, [a], head));
+
+		expect(res.failed).toMatchObject({ kind: "final", stacked: true });
+	});
+
+	it("in merge mode reports a refused fast-forward, and takes a lost answer as done", async () => {
+		const { fake, gh } = world();
+		const a = fake.openPull({ "a.txt": "a" });
+		const built = await gh.build(buildAction(fake, [a], "merge"));
+		const action = landAction(fake, [a], built.sha ?? "", "merge");
+		const url = `${REPO_URL}/git/refs/heads/main`;
+		github.server.use(
+			http.patch(url, () => HttpResponse.json({ message: "Forbidden" }, { status: 403 }), {
+				once: true,
+			}),
+		);
+		expect((await gh.land(action)).failed).toMatchObject({ number: a, kind: "final" });
+
+		github.server.use(
+			http.patch(url, async ({ request }) => {
+				await fake.handle(request);
+				return HttpResponse.json({ message: "Server Error" }, { status: 502 });
+			}),
+		);
+		expect(await gh.land(action)).toMatchObject({ merged: [a], failed: null });
+		expect(fake.queueCheck(a)).toBe("landed with batch 7");
 	});
 
 	it("skips members that are already merged, so a repeated land is harmless", async () => {

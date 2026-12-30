@@ -187,7 +187,7 @@ export async function reconcile(
 				fedBack = true;
 			} else if (a.type === "land") {
 				count(a);
-				const applied = applyLandResult(state, await port.land(a));
+				const applied = applyLandResult(state, await port.land(a), now);
 				state = applied.state;
 				await runSimple(applied.actions);
 				fedBack = true;

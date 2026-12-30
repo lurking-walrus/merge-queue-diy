@@ -17,6 +17,7 @@ import type {
 	EjectionPayload,
 	LandResult,
 	Member,
+	MergeFailure,
 	PullState,
 	ReportState,
 	ReviewCounts,
@@ -156,6 +157,24 @@ function reportCheck(
 	return { status: "in_progress" };
 }
 
+/** What a failed merge means for the PR: `status` is absent when GitHub did not answer. */
+export function mergeFailure(
+	number: number,
+	message: string,
+	o: { status?: number; rateLimited?: boolean; stacked?: boolean },
+): MergeFailure {
+	const { status } = o;
+	if (status === undefined || status >= 500 || o.rateLimited) {
+		return { number, message, kind: "outage" };
+	}
+	if (o.stacked || /\bstack(ed)?\b/i.test(message)) {
+		return { number, message, kind: "final", stacked: true };
+	}
+	const final =
+		[403, 404, 410].includes(status) || /merges? (is|are) not allowed|still a draft/i.test(message);
+	return { number, message, kind: final ? "final" : "retry" };
+}
+
 export function renderEjection(payload: EjectionPayload): string {
 	const refs = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
 	let why: string;
@@ -166,14 +185,23 @@ export function renderEjection(payload: EjectionPayload): string {
 	} else if (payload.reason === "checks_failed") {
 		why = `Required checks failed on its batch: ${(payload.failed_checks ?? []).join(", ") || "unknown"}.`;
 	} else {
-		why = "GitHub refused to merge it.";
+		const said = `"${payload.message ?? "no reason given"}"`;
+		if (payload.stacked) {
+			why = `It is part of a stack of pull requests, which the queue cannot merge. Merge the stack on GitHub, or unstack this pull request. GitHub said: ${said}.`;
+		} else if (payload.attempts) {
+			why = `The queue could not merge it after ${payload.attempts} attempts. GitHub's last answer: ${said}.`;
+		} else {
+			why = `GitHub refused to merge it: ${said}.`;
+		}
 	}
 	return [
 		COMMENT_MARKER,
 		"**Merge queue: removed from the queue.**",
 		"",
 		why,
-		"Push a new commit to re-enter the queue.",
+		payload.reason === "merge_failed"
+			? "Once that is fixed, push a new commit or comment `/queue` to re-enter the queue."
+			: "Push a new commit to re-enter the queue.",
 		"",
 		"```json",
 		JSON.stringify(payload),
@@ -567,41 +595,58 @@ export class RestGitHub implements GitHubPort {
 
 	async land(a: ActionOf<"land">): Promise<LandResult> {
 		const none = { batchId: a.batchId, merged: [], failed: null, treeMatches: null };
-		if ((await this.branchSha(this.baseBranch)) !== a.baseSha) return { ...none, baseMoved: true };
+		if ((await this.branchSha(this.baseBranch)) !== a.baseSha) {
+			// An earlier attempt may have merged members and lost the answer.
+			const merged: number[] = [];
+			for (const m of a.members) {
+				if (!(await this.isMerged(m))) continue;
+				merged.push(m.number);
+				await this.markLanded(m, a.batchId);
+			}
+			return { ...none, merged, baseMoved: true };
+		}
 
 		const merged: number[] = [];
 		let failed: LandResult["failed"] = null;
 
 		if (a.mergeMethod === "squash") {
 			for (const m of a.members) {
-				const { data: p } = await this.kit.rest.pulls.get({ ...this.at, pull_number: m.number });
-				if (p.merged) {
-					merged.push(m.number);
-					continue;
-				}
-				if (p.state !== "open" || p.head.sha !== m.headSha) {
-					failed = { number: m.number, message: "head changed or pull request closed" };
-					break;
-				}
-				// The ruleset requires this check; it turns green only as the PR lands.
-				await this.upsertCheck(m.headSha, "landed", `landed with batch ${a.batchId}`, {
-					status: "completed",
-					conclusion: "success",
-				});
+				let stacked = false;
 				try {
-					await this.kit.rest.pulls.merge({
-						...this.at,
-						pull_number: m.number,
-						merge_method: "squash",
-						sha: m.headSha,
-					});
-					merged.push(m.number);
+					const { data: p } = await this.kit.rest.pulls.get({ ...this.at, pull_number: m.number });
+					// Set on a PR that belongs to a stack; the generated types lack it.
+					stacked = Boolean((p as { stack?: unknown }).stack);
+					if (!p.merged) {
+						if (p.state !== "open" || p.head.sha !== m.headSha) {
+							const message = "head changed or pull request closed";
+							failed = { number: m.number, message, kind: "final" };
+							break;
+						}
+						// The ruleset requires this check, so it is green before the merge.
+						await this.upsertCheck(m.headSha, "merging", `merging with batch ${a.batchId}`, {
+							status: "completed",
+							conclusion: "success",
+						});
+						const { data, status } = await this.kit.rest.pulls.merge({
+							...this.at,
+							pull_number: m.number,
+							merge_method: "squash",
+							sha: m.headSha,
+						});
+						if (!data.merged) {
+							failed = mergeFailure(m.number, data.message, { status, stacked });
+							break;
+						}
+					}
 				} catch (e) {
-					const s = httpStatus(e);
-					if (s !== 405 && s !== 409 && s !== 422) throw e;
-					failed = { number: m.number, message: httpMessage(e) };
-					break;
+					// The answer may be all that was lost.
+					if (!(await this.isMerged(m))) {
+						failed = this.failureOf(m.number, e, stacked);
+						break;
+					}
 				}
+				merged.push(m.number);
+				await this.markLanded(m, a.batchId);
 			}
 		} else {
 			// One non-forced fast-forward: atomic, all or nothing.
@@ -613,24 +658,17 @@ export class RestGitHub implements GitHubPort {
 					force: false,
 				});
 			} catch (e) {
-				if (httpStatus(e) !== 422) throw e;
-				if ((await this.branchSha(this.baseBranch)) !== a.baseSha) {
-					return { ...none, baseMoved: true };
+				const tip = await this.branchSha(this.baseBranch).catch(() => a.baseSha);
+				if (tip !== a.testedSha) {
+					if (tip !== a.baseSha) return { ...none, baseMoved: true };
+					const first = a.members[0];
+					if (!first) throw e;
+					return { ...none, baseMoved: false, failed: this.failureOf(first.number, e, false) };
 				}
-				const first = a.members[0];
-				if (!first) throw e;
-				return {
-					...none,
-					baseMoved: false,
-					failed: { number: first.number, message: httpMessage(e) },
-				};
 			}
 			for (const m of a.members) {
 				merged.push(m.number);
-				await this.upsertCheck(m.headSha, "landed", `landed with batch ${a.batchId}`, {
-					status: "completed",
-					conclusion: "success",
-				});
+				await this.markLanded(m, a.batchId);
 			}
 		}
 
@@ -642,6 +680,35 @@ export class RestGitHub implements GitHubPort {
 				(await this.commit(landed)).tree === (await this.commit(a.testedSha)).tree;
 		}
 		return { batchId: a.batchId, baseMoved: false, merged, failed, treeMatches };
+	}
+
+	private failureOf(number: number, e: unknown, stacked: boolean): MergeFailure {
+		return mergeFailure(number, httpMessage(e), {
+			status: httpStatus(e),
+			rateLimited: isRateLimit(e),
+			stacked,
+		});
+	}
+
+	/** False also when GitHub cannot say. */
+	private async isMerged(m: Member): Promise<boolean> {
+		try {
+			const { data } = await this.kit.rest.pulls.get({ ...this.at, pull_number: m.number });
+			return data.merged && data.head.sha === m.headSha;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Best effort: the PR has merged whether or not its check says so, and a
+	 * check that cannot be written must not hold the queue.
+	 */
+	private async markLanded(m: Member, batchId: number): Promise<void> {
+		await this.upsertCheck(m.headSha, "landed", `landed with batch ${batchId}`, {
+			status: "completed",
+			conclusion: "success",
+		}).catch(() => {});
 	}
 
 	// --- Simple effects -----------------------------------------------------
