@@ -32,6 +32,8 @@ import { cleanupKey, isCleanup, NO_REVIEW_REQUIREMENTS } from "./types";
 const UNRESOLVED = "unresolved review conversation";
 const APPROVALS = "required approvals";
 const STRICT_PAUSE = "queue paused:";
+const STACKED_REFUSAL =
+	"not queued: part of a stack, which the queue cannot merge. Merge the stack on GitHub, or unstack this pull request";
 
 /**
  * True when a PR of this queue is waiting on something GitHub sends no webhook
@@ -123,12 +125,14 @@ export function decide(snap: Snapshot): Step {
 	st.held = st.held.filter((n) => pulls.has(n));
 	st.requested = st.requested.filter((n) => pulls.has(n));
 
-	const wanted = (p: PullState): boolean => {
+	// What has been put forward for the queue, whether or not it can go in.
+	const asked = (p: PullState): boolean => {
 		if (p.draft || p.fromFork || st.held.includes(p.number)) return false;
 		if (cfg.enqueue === "label") return p.labels.includes(cfg.queueLabel);
 		if (cfg.enqueue === "comment") return st.requested.includes(p.number);
 		return true;
 	};
+	const wanted = (p: PullState): boolean => asked(p) && !p.stacked;
 	const isEjected = (n: number) => st.ejected[String(n)] !== undefined;
 
 	// What GitHub would refuse a merge for, beyond checks: the base branch's
@@ -350,7 +354,10 @@ export function decide(snap: Snapshot): Step {
 			"state" | "summary" | "stalledBatch"
 		> | null = null;
 		const position = waitingLine.findIndex((e) => e.number === p.number);
-		if (st.frozen !== null) {
+		if (p.stacked && asked(p)) {
+			// Not stored as an ejection: once unstacked it is queued, with no new push.
+			report = { state: "ejected", summary: STACKED_REFUSAL };
+		} else if (st.frozen !== null) {
 			if (wanted(p)) report = { state: "waiting", summary: `queue frozen: ${st.frozen}` };
 		} else if (pausedByStrict && !(inBatch.has(p.number) && st.batch?.status === "landing")) {
 			if (wanted(p)) report = { state: "waiting", summary: strictSummary(snap.baseBranch) };

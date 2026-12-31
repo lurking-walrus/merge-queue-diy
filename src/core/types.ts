@@ -26,6 +26,8 @@ export interface PullState {
 	draft: boolean;
 	/** Fork pull requests are never queued: a batch branch runs with repository secrets. */
 	fromFork: boolean;
+	/** Part of a GitHub stack. The merge API cannot merge it, so it is never queued. */
+	stacked?: boolean;
 	labels: string[];
 	/** Rollup of `config.prChecks` on the head commit. */
 	checks: Rollup;

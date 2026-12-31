@@ -57,6 +57,7 @@ interface FakePull {
 	headSha: string;
 	draft: boolean;
 	fromFork: boolean;
+	stacked?: boolean;
 	labels: string[];
 	updatedAt: number;
 	state: "open" | "merged" | "closed";
@@ -172,6 +173,11 @@ export class FakeGitHub {
 
 	setLabels(number: number, labels: string[]): void {
 		this.pull(number).labels = labels;
+	}
+
+	/** Puts a PR in a GitHub stack, or takes it out. Its head does not move. */
+	setStacked(number: number, stacked: boolean): void {
+		this.pull(number).stacked = stacked;
 	}
 
 	pushToPull(number: number, changes: Changes): void {
@@ -777,6 +783,7 @@ export class FakeGitHub {
 			state: p.state === "open" ? "open" : "closed",
 			merged: p.state === "merged",
 			draft: p.draft,
+			...(p.stacked ? { stack: { position: 1, size: 2, base: { ref: "main" } } } : {}),
 			title: `PR ${p.number}`,
 			updated_at: iso(p.updatedAt),
 			labels: p.labels.map((name) => ({ name })),

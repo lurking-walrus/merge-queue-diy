@@ -28,6 +28,7 @@ interface World {
 	): number;
 	pushToPull(number: number, changes: Changes): void;
 	setLabels(number: number, labels: string[]): void;
+	setStacked(number: number, stacked: boolean): void;
 	pushToBase(changes: Changes): void;
 	closePull(number: number): void;
 	refuseMerge(number: number, refusal: MergeRefusal): void;
@@ -346,6 +347,26 @@ describe.each(worlds)("merge queue, end to end against $name", ({ make }) => {
 		expect(sim.pullState(a)).toBe("merged");
 		expect(sim.queueCheck(a)).toBe("landed with batch 1");
 		expect(sim.queueCheck(b)).toBe("landed with batch 1");
+	});
+
+	it("refuses a stacked PR on entry, and queues it once it is unstacked", async () => {
+		const { sim, port, store, cfg } = setup(config());
+		const a = sim.openPull({ "a.txt": "a" });
+		const b = sim.openPull({ "b.txt": "b" });
+		sim.setStacked(a, true);
+
+		await drive(sim, port, store, cfg);
+
+		expect([sim.pullState(a), sim.pullState(b)]).toEqual(["open", "merged"]);
+		expect(sim.lastReport(a)?.state).toBe("ejected");
+		expect(sim.queueCheck(a)).toContain("Merge the stack on GitHub, or unstack");
+		expect(sim.comments).toEqual([]);
+
+		sim.setStacked(a, false);
+		await drive(sim, port, store, cfg);
+
+		expect(sim.pullState(a)).toBe("merged");
+		expect(sim.queueCheck(a)).toMatch(/^landed with batch/);
 	});
 
 	/** Two PRs in one batch, the first of whose merges GitHub refuses. */
