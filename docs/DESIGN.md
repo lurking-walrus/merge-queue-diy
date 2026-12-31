@@ -178,7 +178,8 @@ docs/
 
 **Enqueue.** Default `enqueue: auto` — every non-draft, same-repo PR is queued
 as soon as its own required checks are green, which replaces an auto-merge
-workflow outright. Also supported: a `queue` label, or a `/queue` comment. Fork PRs are never
+workflow outright. Also supported: a `queue` label, or a `/queue` comment. PRs in a GitHub
+stack are refused, see below. Fork PRs are never
 queued: they are attacker-authored by definition, and a batch branch runs with
 repository secrets.
 
@@ -267,8 +268,11 @@ merged the batch is kept and landing is retried without a new CI run, holding
 the queue for at most about 6 minutes (36 in an outage); after a partial
 landing the rest is rebuilt, and the PR waiting to retry does not hold it up.
 A batch waiting to retry is dropped when a member is pushed to or taken out.
-The ejection comment quotes GitHub's reason. Stacks are not supported: a
-stacked PR is refused when its merge is tried.
+The ejection comment quotes GitHub's reason. Stacks are not supported: a PR
+in a stack is refused on entry, with a failed check that says to merge the
+stack on GitHub or unstack it. Nothing is stored, so it is queued once it is
+unstacked, with no new push. One added to a stack after entry is refused when
+its merge is tried.
 
 ### A batch whose machine went away
 

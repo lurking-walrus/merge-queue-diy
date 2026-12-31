@@ -157,6 +157,9 @@ function reportCheck(
 	return { status: "in_progress" };
 }
 
+/** GitHub sets `stack` on a PR that belongs to one; the generated types lack it. */
+const isStacked = (pull: object): boolean => Boolean((pull as { stack?: unknown }).stack);
+
 /** What a failed merge means for the PR: `status` is absent when GitHub did not answer. */
 export function mergeFailure(
 	number: number,
@@ -282,7 +285,8 @@ export class RestGitHub implements GitHubPort {
 			const fromFork = p.head.repo?.full_name !== p.base.repo.full_name;
 			const draft = p.draft ?? false;
 			const labels = p.labels.map((l) => l.name);
-			if (fromFork || draft) {
+			const stacked = isStacked(p);
+			if (fromFork || draft || stacked) {
 				// Never queued, so do not spend API calls on them.
 				return {
 					number: p.number,
@@ -290,6 +294,7 @@ export class RestGitHub implements GitHubPort {
 					headUpdatedAt: epochSeconds(p.updated_at),
 					draft,
 					fromFork,
+					stacked,
 					labels,
 					checks: { state: "pending", failed: [] },
 					upToDate: false,
@@ -614,8 +619,7 @@ export class RestGitHub implements GitHubPort {
 				let stacked = false;
 				try {
 					const { data: p } = await this.kit.rest.pulls.get({ ...this.at, pull_number: m.number });
-					// Set on a PR that belongs to a stack; the generated types lack it.
-					stacked = Boolean((p as { stack?: unknown }).stack);
+					stacked = isStacked(p);
 					if (!p.merged) {
 						if (p.state !== "open" || p.head.sha !== m.headSha) {
 							const message = "head changed or pull request closed";

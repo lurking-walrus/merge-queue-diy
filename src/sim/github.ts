@@ -43,6 +43,7 @@ interface SimPull {
 	forkBase: string;
 	draft: boolean;
 	fromFork: boolean;
+	stacked?: boolean;
 	labels: string[];
 	headUpdatedAt: number;
 	state: "open" | "merged" | "closed";
@@ -149,6 +150,11 @@ export class SimGitHub implements GitHubPort {
 		});
 		this.startCi(headSha, "pr");
 		return number;
+	}
+
+	/** Puts a PR in a GitHub stack, or takes it out. Its head does not move. */
+	setStacked(number: number, stacked: boolean): void {
+		this.pull(number).stacked = stacked;
 	}
 
 	pushToPull(number: number, changes: Changes): void {
@@ -266,6 +272,7 @@ export class SimGitHub implements GitHubPort {
 				headUpdatedAt: p.headUpdatedAt,
 				draft: p.draft,
 				fromFork: p.fromFork,
+				stacked: p.stacked ?? false,
 				labels: [...p.labels],
 				checks: await this.readChecks(p.headSha, config.prChecks),
 				upToDate: p.forkBase === baseSha,
