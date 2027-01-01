@@ -6,8 +6,8 @@ name: License check
 # and its license. Exceptions go in .github/license-exceptions.json; only the
 # owner adds one.
 #
-# Report-only for now: findings do not fail the job, and the check is not
-# required. Delete the `with:` block below to enforce.
+# Enforcing (report-only: false): a dependency that needs owner sign-off fails
+# the check.
 
 on:
   pull_request:
@@ -26,4 +26,4 @@ jobs:
   licenses:
     uses: lurking-walrus/gh-automation/.github/workflows/license-check.yml@7ed23f66a5b7dba945d3000b3d8eb8297c73abfa # main 2026-12-16 (BlueOak-1.0.0, Claude Agent SDK terms)
     with:
-      report-only: true
+      report-only: false
