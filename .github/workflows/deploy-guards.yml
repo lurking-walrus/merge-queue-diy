@@ -9,8 +9,13 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
+# The event and the label are part of the group. Dependabot opens a pull request
+# and labels it in the same second, which starts two runs on one commit. In a
+# shared group one of them is cancelled, and GitHub then refuses the merge
+# ("required status checks are cancelled") even though the other run passed.
+# A new push still cancels the run of the previous push.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.action }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 permissions:
